@@ -615,6 +615,17 @@ mod tests {
     }
 
     #[test]
+    fn store_accepts_a_trailing_zero_table_entry() {
+        let mut data = synthetic_store((0x100, 0, 4), (0x300, 0x4000, 0));
+        data[4..8].copy_from_slice(&3u32.to_le_bytes());
+        let store = Store::from_bytes(data).unwrap();
+        assert_eq!(store.chunks.len(), 1);
+        assert_eq!(store.chunks[0].file_off, 0x100);
+        assert_eq!(store.chunks[0].file_len, 0x200);
+        assert_eq!(store.chunks[0].vlen, 0x4000);
+    }
+
+    #[test]
     fn store_rejects_backwards_file_ranges() {
         let data = synthetic_store((0x200, 0, 0), (0x100, 0x4000, 0));
         assert!(Store::from_bytes(data).is_err());
