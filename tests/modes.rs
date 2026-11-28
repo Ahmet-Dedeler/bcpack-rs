@@ -111,7 +111,8 @@ fn bc7_mode6_by_hand() {
     t.control[bc7::control_code(20, 0)] = Some(c6);
     let n = 2;
     let mut l = lanes(16, 2 * n);
-    let mut set = |lane: usize, i: usize, half: usize, v: u16| l.symbols[lane * 2 * n + 2 * i + half] = v;
+    let mut set =
+        |lane: usize, i: usize, half: usize, v: u16| l.symbols[lane * 2 * n + 2 * i + half] = v;
     for i in 0..n {
         set(15, i, 0, 20);
     }
@@ -324,6 +325,8 @@ fn compressed_mip_tail_to_dx10_dds() {
                 etpf_off: 0,
             };
             let tex = Texture {
+                dimension: 1,
+                non_tail: 1,
                 index: 0,
                 hash: 0,
                 width: 5,

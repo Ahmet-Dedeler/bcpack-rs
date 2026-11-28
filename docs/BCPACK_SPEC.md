@@ -10,6 +10,8 @@ Status words used below:
 
 Earlier versions of this file described fitted exponential frequency tables (`lambda(q)`), a hand-derived lane read schedule and a guessed block assembly. All three were wrong and are gone. The exact tables come from the Verilog (section 3), and the read schedule falls out of the clocked lane model plus the feeder rule (section 4).
 
+The current strict decoding contract and table limitations are recorded in [the audit](findings/audit.md). Historical fitting results below are not independent confirmation of every table entry.
+
 ## 1. Container
 
 A texture pool is an `RDS5` store. A chunk is a range of the store's virtual (unpacked) address space; one texture's mip chain can span several chunks, and one chunk can hold parts of several textures.
@@ -17,10 +19,10 @@ A texture pool is an `RDS5` store. A chunk is a range of the store's virtual (un
 | Field | Meaning |
 |---|---|
 | `0x00` | `RDS5` |
-| `0x04` u32 | n, number of chunk table entries (the last one is an end marker) |
-| `0x08` u32, `0x0C` bits 0-7 | virtual size |
+| `0x04` u32 | n, chunk count + 2 (one extra header count and a table end marker) |
+| `0x08` u32, `0x0C` bits 0-23 | virtual size |
 | `0x10` u32 | ETPF texture index offset / 256 |
-| `0x18` | n entries of (u32 a, u32 b) |
+| `0x18` | n - 1 entries of (u32 a, u32 b), describing n - 2 chunks and a sentinel |
 
 Entry i describes chunk i, which runs to entry i + 1 in both address spaces:
 
@@ -76,7 +78,7 @@ x   = f * (x >> 16) + cf - c   (mod 2^32)
 
 **Models.** For alphabet index `eab` (alphabet of eab + 1 bits) and model q, symbols are grouped in segments: segment 0 is symbol 0, segment k >= 1 is symbols [2^(k-1), 2^k). Each segment has a base (cumulative frequency) and a per-symbol frequency; slot 0 is reserved, so a symbol whose cumulative frequency would be 0 gets `(f - 1, 1)`. The inverse uses the Verilog's reciprocal path `steps = ((cf - base + rn) * rf >> 15) >> rs`. All five tables (`base`, `freq`, `rf`, `rs`, `rn`, 9 x 16 x 10 each) are generated from the Verilog source by `tools/gen_tables.py` into `src/tables.rs` and `python/bcpack_tables.py`, with a SHA-256 checked by both test suites. A unit test checks that the reciprocal inverse equals exact division for every cf of every model.
 
-**End of a fragment.** When the payload is exhausted: if x = L, the next fragment header follows; otherwise the lane drains (keeps emitting without reading) until x <= L. **End of the lane**: after its last symbol a lane's state must be `L`, `L >> 8` or `L >> 16` (the encoder may drop up to two trailing zero bytes). Anything else is an error.
+**End of a fragment.** When the payload is exhausted: if x = L, the next fragment header follows; otherwise the lane drains (keeps emitting without reading) until x <= L. **End of the lane**: after its last symbol a lane's state must be `L`, `L >> 8` or `L >> 16` (the encoder may drop up to two trailing zero bytes). Anything else is an error. The same convergence test applies before a flushed fragment resets the state; otherwise an invalid intermediate fragment could be hidden by a later valid one. Non-flushed fragments may carry partial state into their successor.
 
 Status: **exact** (Microsoft RTL). The retail check: under these tables every lane of every sampled chunk converges; under the earlier fitted `lambda(q)` tables 0/120.
 
@@ -105,7 +107,7 @@ d = (v >> 1)          if v is even        # 0, 1, 2, ... 127
 
 i.e. `d = unzigzag(v) mod 256`. d = 0 means "no reference" (predict zero). Otherwise the prediction P is the six endpoint fields of block `i - d`.
 
-That is the case lane 1 = 0. In general (the same rule as the BC3, BC4 and BC5 lanes, [`format::references`]): lane 1 is the **index reference** `x`, and the endpoint reference is `d = (x + unzigzag(lane 0)) mod 256`. Each pixel's index residual (section 5.4) is added along the endpoint line (codes 0, 2, 3, 1 = positions 0, 1, 2, 3), modulo 4, to the same pixel of block `i - x`. An index reference before block 0 has no known table yet: it reads zero and the block counts as unfitted. Lane 1 was 0 in every retail chunk measured, so this changes no retail output; it matters for streams that use it, such as other encoders' output. Reported in issue #10 with a two-block case, which is now `tests/roundtrip.rs::bc1_lane1_index_reference`.
+That is the case lane 1 = 0. In general (the same rule as the BC3, BC4 and BC5 lanes, [`format::references`]): lane 1 is the **index reference** `x`, and the endpoint reference is `d = (x + unzigzag(lane 0)) mod 256`. Each pixel's index residual (section 5.4) is added along the endpoint line (codes 0, 2, 3, 1 = positions 0, 1, 2, 3), modulo 4, to the same pixel of block `i - x`. An index reference before block 0 has no known table yet: diagnostic assembly reads zero and counts the dependency, while high-level decoding refuses the chunk. Lane 1 was 0 in every retail chunk measured, so this changes no retail output; it matters for streams that use it, such as other encoders' output. Reported in issue #10 with a two-block case, which is now `tests/roundtrip.rs::bc1_lane1_index_reference`.
 
 ### 5.2 Lanes 2-7: endpoint residuals
 
@@ -121,7 +123,7 @@ Status: **verified**. On textures without references before block 0, the decoded
 
 ### 5.3 References before block 0: the preset window
 
-When d > i the reference points before the chunk. It reads slot `(i - d) mod 256` of a **fixed 256-entry table of endpoint fields**, the same for every chunk. The table is not in the stream. The decoder loads it from `data/bc1_window.json`, where each slot is `[R0, G0, B0, R1, G1, B1]` or `null` (not fitted yet; decoded as zeros, and the decoder reports how many blocks depend on such slots).
+When d > i the reference points before the chunk. It reads slot `(i - d) mod 256` of a **fixed 256-entry table of endpoint fields**, the same for every chunk. The table is not in the stream. The decoder loads it from `data/bc1_window.json`, where each slot is `[R0, G0, B0, R1, G1, B1]` or `null` (unavailable; diagnostic assembly counts dependencies, and high-level decoding refuses them).
 
 Status: **complete (fitted, then corrected against a reference)**. The values were first fitted against mip consistency, which gave 254 slots. Compared with the format's constant BC1 dictionary as a reference decoder carries it (255 entries standing for blocks -1 to -255, so slot 0 does not exist), 180 fitted slots were equal, 74 were off by an L1 distance of 1 to 8, and slot 4 had never been referenced. Those 75 now hold the reference value; on the 600-texture mip check the median moved from 35.39 to 35.52 dB and the textures below 25 dB from 3 to 0. The notes below describe the original fit. Slot 242's single value fits 100/100 textures that use it, and fits on two halves of the data agree. With the full table, 600/600 random pair textures decode at a 35.4 dB median against the plain mip 1. The entries look like a trained codebook of common endpoint pairs and follow no formula of the slot index.
 
@@ -137,9 +139,9 @@ for quadrant q in (TL, TR, BL, BR) with origin (ox, oy) in ((0,0), (2,0), (0,2),
         index |= codes[k] << 2 * (4 * (oy + dy) + ox + dx)
 ```
 
-Symbols 0-3 are the uniform quadrants with code `sym ^ 2` (0 = all code 2, 1 = all code 3, 2 = all c0, 3 = all c1). Index lanes are not predicted from the referenced block.
+Symbols 0-3 are the uniform quadrants with code `sym ^ 2` (0 = all code 2, 1 = all code 3, 2 = all c0, 3 = all c1). The index reference from lane 1 predicts positions along the endpoint line as described in section 5.1.
 
-The codebook is `data/bc1_quad_table.json`. Status: **fitted**; symbols 0-3 measured exactly. Fits on disjoint halves of the stores agree on 248/256 entries (99.76% of quadrant occurrences); the 8 that differ are 4 rare mirror pairs (229/235, 230/231, 247/248, 254/255). Held-out decodes score 36.1-36.6 dB median against the plain mip 1, against a 37.9 dB ceiling for plain BC1.
+The codebook is `data/bc1_quad_table.json`. Current status: **252 available ranks**; ranks 229, 235, 247 and 248 have null codes after disagreement with independent SDK probes and cause high-level refusal. The following describes the historical fit; symbols 0-3 measured exactly. Fits on disjoint halves of the stores agree on 248/256 entries (99.76% of quadrant occurrences); the 8 that differ are 4 rare mirror pairs (229/235, 230/231, 247/248, 254/255). Held-out decodes score 36.1-36.6 dB median against the plain mip 1, against a 37.9 dB ceiling for plain BC1.
 
 ### 5.5 Block order
 

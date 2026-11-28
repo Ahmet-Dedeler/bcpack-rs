@@ -95,6 +95,11 @@ pub fn decode_chunk(
             (r.blocks, r.dictionary_refs, r.unfitted_blocks)
         }
     };
+    if unfitted_blocks != 0 {
+        return Err(rans::DecodeError::Invalid(format!(
+            "{unfitted_blocks} blocks depend on unknown table entries"
+        )));
+    }
     Ok(DecodedChunk {
         blocks,
         dictionary_refs,

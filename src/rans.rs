@@ -225,7 +225,10 @@ static MODELS: OnceLock<Vec<Model>> = OnceLock::new();
 
 /// The 9 x 16 models, built once.
 pub fn model(eab: u8, q: u8) -> &'static Model {
-    assert!(eab < 9 && q < 16, "rANS model out of range: eab={eab}, q={q}");
+    assert!(
+        eab < 9 && q < 16,
+        "rANS model out of range: eab={eab}, q={q}"
+    );
     let all = MODELS.get_or_init(|| {
         let mut v = Vec::with_capacity(144);
         for e in 0..9 {
@@ -407,8 +410,13 @@ pub fn decode_lanes<S: ByteSource>(
     }
     let total_cap = n
         .checked_mul(target)
-        .filter(|&c| c.checked_mul(std::mem::size_of::<u16>()).is_some_and(|b| b <= isize::MAX as usize))
-        .ok_or_else(|| DecodeError::Invalid(format!("symbol buffer size overflow ({n} x {target})")))?;
+        .filter(|&c| {
+            c.checked_mul(std::mem::size_of::<u16>())
+                .is_some_and(|b| b <= isize::MAX as usize)
+        })
+        .ok_or_else(|| {
+            DecodeError::Invalid(format!("symbol buffer size overflow ({n} x {target})"))
+        })?;
     let mut symbols = Vec::new();
     symbols
         .try_reserve_exact(total_cap)
@@ -448,7 +456,11 @@ pub fn decode_lanes<S: ByteSource>(
     let mut exhausted_mask: u32 = 0;
     let mut cycle: u64 = 0;
     let max_cycles: u64 = 64u64
-        .saturating_mul((n as u64).saturating_mul(target as u64).saturating_add(stream_len as u64))
+        .saturating_mul(
+            (n as u64)
+                .saturating_mul(target as u64)
+                .saturating_add(stream_len as u64),
+        )
         .saturating_add(1000);
     let mut total_syms: u64 = 0;
     let mut last_prog = (usize::MAX, u64::MAX, u32::MAX);
@@ -650,6 +662,9 @@ fn phase1(i: usize, ln: &mut Lane) -> Result<(), DecodeError> {
                             }
                         }
                     } else if x <= L {
+                        if ln.flush && !is_legal_end_state(x) {
+                            return Err(DecodeError::IllegalEndState { lanes: vec![i] });
+                        }
                         if new_out > 0 {
                             ln.state = HDR0;
                             if ln.flush {
@@ -946,7 +961,7 @@ pub fn decode_lanes_fast(
                         needs |= (take as u32) << i;
                         continue;
                     }
-                    transition(ln, x);
+                    transition(i, ln, x)?;
                     proc_mask &= !(1u32 << i);
                     if ln.state == DRAIN {
                         drain_mask |= 1u32 << i;
@@ -958,7 +973,7 @@ pub fn decode_lanes_fast(
                     if x > L {
                         continue;
                     }
-                    transition(ln, x);
+                    transition(i, ln, x)?;
                     drain_mask &= !(1u32 << i);
                 }
                 _ => {
@@ -1097,7 +1112,10 @@ fn decode_step(ln: &mut FastLane, take: bool, symbols: &mut [u16]) -> u32 {
 
 /// End of a fragment's input (PROCESSING) or of draining: same rules as [`phase1`].
 #[cold]
-fn transition(ln: &mut FastLane, x: u32) {
+fn transition(i: usize, ln: &mut FastLane, x: u32) -> Result<(), DecodeError> {
+    if ln.state == DRAIN && ln.flush && x <= L && !is_legal_end_state(x) {
+        return Err(DecodeError::IllegalEndState { lanes: vec![i] });
+    }
     if ln.out_rem == 0 {
         ln.done = true;
         ln.state = IDLE;
@@ -1110,6 +1128,7 @@ fn transition(ln: &mut FastLane, x: u32) {
             ln.p1 = 0;
         }
     }
+    Ok(())
 }
 
 /// Decode lanes from a byte slice and check that everything after the last

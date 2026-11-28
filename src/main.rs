@@ -25,7 +25,7 @@ Usage:
       Sample every K-th chunk within each supported format and report convergence and speed.
   bcpack bench [--format FORMAT] <chunk.bin> <blocks> [seconds]
       Single-thread decode speed on one chunk.
-  FORMAT is bc1 (default), bc3, bc4, bc5 or bc7.
+  FORMAT is bc1 (default), bc3, bc4, bc5 or bc7; symbols also accepts bc6h.
 
 BC1 table options:
   --window <file.json>   preset endpoint window (default: built-in data/bc1_window.json)
@@ -67,11 +67,19 @@ fn parse(command: &str, args: &[String]) -> Opts {
     };
     while i < args.len() {
         match args[i].as_str() {
+            "--" => {
+                o.pos.extend_from_slice(&args[i + 1..]);
+                break;
+            }
             "--format" => {
                 if !matches!(command, "symbols" | "bench") {
                     die("--format applies to symbols and bench");
                 }
-                o.format = supported_mode(&val(i));
+                o.format = if command == "symbols" {
+                    Mode::from_name(&val(i)).unwrap_or_else(|| die("unknown symbol format"))
+                } else {
+                    supported_mode(&val(i))
+                };
                 i += 2;
             }
             "--window" => {
@@ -91,8 +99,10 @@ fn parse(command: &str, args: &[String]) -> Opts {
             "--every" => {
                 o.every = val(i)
                     .parse::<usize>()
-                    .unwrap_or_else(|_| die("bad --every"))
-                    .max(1);
+                    .unwrap_or_else(|_| die("bad --every"));
+                if o.every == 0 {
+                    die("--every must be positive");
+                }
                 i += 2;
             }
             "--max-blocks" => {
@@ -103,6 +113,7 @@ fn parse(command: &str, args: &[String]) -> Opts {
                 o.emit = Some(PathBuf::from(val(i)));
                 i += 2;
             }
+            value if value.starts_with('-') => die(format!("unknown option {value}")),
             _ => {
                 o.pos.push(args[i].clone());
                 i += 1;
@@ -273,11 +284,12 @@ fn cmd_scan(o: &Opts) {
     rayon::ThreadPoolBuilder::new()
         .num_threads(o.jobs)
         .build_global()
-        .ok();
+        .unwrap_or_else(|e| die(format!("cannot create worker pool: {e}")));
     if let Some(d) = &o.emit {
         std::fs::create_dir_all(d).unwrap_or_else(|e| die(e));
     }
     let t0 = Instant::now();
+    let mut failed_store = false;
     let mut total = Tally::default();
     let mut total_by_mode: BTreeMap<Mode, Tally> = BTreeMap::new();
     let mut stem_counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -293,6 +305,7 @@ fn cmd_scan(o: &Opts) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("{path}: {e}");
+                failed_store = true;
                 continue;
             }
         };
@@ -449,6 +462,9 @@ fn cmd_scan(o: &Opts) {
             total.out_bytes as f64 / total.secs / 1e6,
             wall
         );
+    }
+    if failed_store || total.ok != total.chunks || !total.errors.is_empty() {
+        process::exit(1);
     }
 }
 

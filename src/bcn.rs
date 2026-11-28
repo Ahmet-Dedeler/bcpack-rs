@@ -37,7 +37,7 @@
 //! `docs/findings/bc345-bc7.md`).
 
 use crate::format::{self, Mode, Source, DICTIONARY};
-use crate::rans::{self, DecodeError, LaneOutput};
+use crate::rans::{DecodeError, LaneOutput};
 use serde_json::Value;
 
 /// Position on the alpha line -> BC4 3-bit code.
@@ -296,7 +296,10 @@ impl Tables {
             .as_array()
             .ok_or_else(|| format!("{name}: missing \"dictionary\""))?;
         if dict.len() != DICTIONARY {
-            return Err(format!("{name}: {} dictionary entries, need 255", dict.len()));
+            return Err(format!(
+                "{name}: {} dictionary entries, need 255",
+                dict.len()
+            ));
         }
         for (k, e) in dict.iter().enumerate() {
             if e.is_null() {
@@ -304,25 +307,34 @@ impl Tables {
             }
             let (st, unk) = &mut t.dictionary[k];
             let ep = e["ep"].as_array().filter(|a| a.len() == layout.endpoints());
-            let ep = ep.ok_or_else(|| format!("{name}: entry {k} needs {} endpoint values", layout.endpoints()))?;
+            let ep = ep.ok_or_else(|| {
+                format!(
+                    "{name}: entry {k} needs {} endpoint values",
+                    layout.endpoints()
+                )
+            })?;
             for (j, x) in ep.iter().enumerate() {
                 if x.is_null() {
                     continue;
                 }
                 let lim = 1u64 << layout.ep_bits[j];
                 let x = x.as_u64().filter(|&x| x < lim);
-                st.ep[j] = x.ok_or_else(|| format!("{name}: entry {k} endpoint {j} out of range"))? as u8;
+                st.ep[j] =
+                    x.ok_or_else(|| format!("{name}: entry {k} endpoint {j} out of range"))? as u8;
                 unk.ep &= !(1 << j);
             }
             let ix = e["ix"].as_array().filter(|a| a.len() == layout.indices());
-            let ix = ix.ok_or_else(|| format!("{name}: entry {k} needs {} index values", layout.indices()))?;
+            let ix = ix.ok_or_else(|| {
+                format!("{name}: entry {k} needs {} index values", layout.indices())
+            })?;
             for (p, x) in ix.iter().enumerate() {
                 if x.is_null() {
                     continue;
                 }
                 let lim = 1u64 << layout.ix_bits(p);
                 let x = x.as_u64().filter(|&x| x < lim);
-                st.ix[p] = x.ok_or_else(|| format!("{name}: entry {k} index {p} out of range"))? as u8;
+                st.ix[p] =
+                    x.ok_or_else(|| format!("{name}: entry {k} index {p} out of range"))? as u8;
                 unk.ix &= !(1 << p);
             }
         }
@@ -523,7 +535,12 @@ impl Default for History {
 
 impl History {
     #[inline]
-    fn get<'a>(&'a self, t: &'a Tables, src: Source, zero: &'a (State, Unknown)) -> &'a (State, Unknown) {
+    fn get<'a>(
+        &'a self,
+        t: &'a Tables,
+        src: Source,
+        zero: &'a (State, Unknown),
+    ) -> &'a (State, Unknown) {
         match src {
             Source::Zero => zero,
             Source::Block(j) => &self.states[j & 255],
@@ -577,12 +594,31 @@ pub fn assemble(lanes: &LaneOutput, t: &Tables) -> Rebuilt {
 
 /// Decode the lane symbols of a BC3, BC4 or BC5 chunk whose unpacked size is
 /// `unpacked_len` bytes.
-pub fn decode_symbols(mode: Mode, chunk: &[u8], unpacked_len: usize) -> Result<LaneOutput, DecodeError> {
-    rans::decode_slice(chunk, mode.alphabet_bits(), unpacked_len / 8)
+pub fn decode_symbols(
+    mode: Mode,
+    chunk: &[u8],
+    unpacked_len: usize,
+) -> Result<LaneOutput, DecodeError> {
+    if Layout::of(mode).is_none()
+        || unpacked_len == 0
+        || !unpacked_len.is_multiple_of(mode.block_bytes())
+    {
+        return Err(DecodeError::Invalid(
+            "BC3/BC4/BC5 output size must contain whole blocks".into(),
+        ));
+    }
+    mode.decode_symbols(chunk, unpacked_len / mode.block_bytes())
 }
 
 /// BCPack BC3, BC4 or BC5 chunk bytes -> blocks in stream order.
 pub fn decode(chunk: &[u8], unpacked_len: usize, t: &Tables) -> Result<Rebuilt, DecodeError> {
     let lanes = decode_symbols(t.layout.mode, chunk, unpacked_len)?;
-    Ok(assemble(&lanes, t))
+    let out = assemble(&lanes, t);
+    if out.unfitted_blocks != 0 {
+        return Err(DecodeError::Invalid(format!(
+            "{} blocks depend on unknown table entries",
+            out.unfitted_blocks
+        )));
+    }
+    Ok(out)
 }

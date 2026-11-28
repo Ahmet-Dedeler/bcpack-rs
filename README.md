@@ -8,23 +8,29 @@ Decoder for **BCPack**, the rANS entropy codec that the Xbox Series X|S Media De
   <sub>Questions, previews, bug reports and format research. Come say hi.</sub>
 </p>
 
-Licensed under `MIT OR Apache-2.0`. The repository contains no game data; all tests use synthetic streams.
+Source is offered under `MIT OR Apache-2.0`. The repository contains no game data; committed tests use synthetic streams. Some pre-existing bundled dictionaries have separate, unresolved provenance; see [the audit](docs/findings/audit.md#table-provenance).
 
 ## Status
 
-**BC1, BC3, BC4, BC5 and BC7 decode in the Rust library and CLI.** The synthetic stream encoder, whole-texture DDS export, PNG export and store scanning support all five formats. **BC6H** has its entropy layer solved (16 lanes in `src/format.rs`), with block rebuild not implemented yet.
+**BC1, BC3, BC4, BC5 and BC7 decode in the Rust library and CLI when the required table entries are available.** The synthetic stream encoder, whole-texture DDS export, PNG export and store scanning support all five formats. **BC6H** has its entropy layer solved (16 lanes in `src/format.rs`), with block rebuild not implemented yet.
 
 | Part | Status |
 |---|---|
 | Entropy layer (rANS) | **Exact.** Microsoft's MDU tables from the public [`silicon-rans`](https://github.com/microsoft/silicon-rans) Verilog (MIT), a clock-for-clock port of its lane decoder, bytes fed in lane order (8 per clock) with all lanes (12 or 16) in lockstep. Every lane must consume exactly its byte budget and end in a legal state, so a wrong rule fails loudly |
-| BC1 (`bcpack::bc1`, CLI, Python) | **Decodes.** Endpoints verified (back-reference distance + zigzag residuals), complete 255-entry preset window (`data/bc1_window.json`), fitted 256-entry quadrant index codebook (`data/bc1_quad_table.json`; two independent fits agree on 248/256 entries, 99.76% of quadrants, 8 rare mirror pairs uncertain). Stream order = standard Gfx10 tiled order |
-| BC3, BC4, BC5 (`bcpack::bcn`) | **Decodes.** Exact block rebuild rules and complete constant tables (`data/bc3.json`, `bc4.json`, `bc5.json`: 64-entry alpha pair ranks, BC3 256-entry colour quadrant ranks, 255-entry dictionaries). Byte-identical to a reference decoder on all 35 BC3 (660,992 blocks), 77 BC4 (201,728 blocks) and 333 BC5 (4,890,368 blocks) chunks across 57 stores, and independently validated on 100 BC5 + 1 BC3 chunks in issue #5. |
-| BC7 (`bcpack::bc7`) | **Decodes.** 16 lanes (widths `4,4,8,8,8,8,8,7,7,5,6,8,8,8,8,5`), two symbols per lane per 16-byte block, exact block rebuild, all 285 control codes and the 255-entry single-subset dictionary (`data/bc7.json`). Byte-identical to a reference decoder on all 5,167 BC7 chunks (80,055,040 blocks) across 57 stores, and independently validated on 28 chunks in issue #5. |
+| BC1 (`bcpack::bc1`, CLI, Python) | Endpoint prediction and index reconstruction; 252 bundled quadrant ranks available. Ranks 229, 235, 247 and 248 were withdrawn after independent SDK disagreement. Affected chunks refuse unless the caller supplies a validated codebook. Pre-chunk index histories remain unknown. |
+| BC3, BC4, BC5 (`bcpack::bcn`) | Block reconstruction and bundled pair/quadrant/dictionary tables. The audit compared 3 BC3, 77 BC4 and 13 BC5 chunks byte for byte with independent SDK results; all agreed. Bundled dictionary provenance remains unresolved. |
+| BC7 (`bcpack::bc7`) | Block reconstruction, controls and dictionary support. All 28 replayed audit chunks agreed byte for byte with independent SDK results. Unknown controls or dictionary precision cause refusal. |
 | BC6H (`bcpack::format::Mode::Bc6h`) | **Entropy layer only.** 16 lanes (widths `4,4,8,8,8,5,5,5,6,6,6,8,8,8,8,5`); every chunk in the corpus converges at the rANS layer. Block rebuild not implemented yet |
 
-### Verified numbers (this decoder)
+### Current audit
 
-All measured on retail Xbox Series texture pools with the commands in [Reproducing](#reproducing) (plus `docs/findings/bc345-bc7.md`). No game data is in this repository.
+The audit replayed 127 existing game-chunk identities without changing their frozen roles: 123 decoded with bundled tables and matched independent SDK hashes; one BC1 chunk matched with a private SDK-derived `--quads` override; three BC6H chunks were explicitly unsupported. It also probes all 256 BC1 ranks in each of four quadrant lanes. See [audit methods and limitations](docs/findings/audit.md). No SDK constants or game data were added.
+
+High-level `decode` / `decode_chunk` and exports refuse unknown dependencies. Low-level `assemble` remains a diagnostic API: callers must inspect its unknown counts before using the bytes.
+
+### Historical measurements (not repeated by this audit)
+
+The following are earlier research reports, retained for context, rather than validation of the current strict decoder or independent confirmation of bundled tables. No game data is in this repository.
 
 | Check | Result |
 |---|---|
@@ -70,11 +76,13 @@ bcpack ttpf-export pool.ttpf 318 out.dds        # mip 0 in BC1, BC3, BC4, BC5 or
 bcpack bench --format bc7 chunk.bin 4096        # single-core speed (default format: bc1)
 ```
 
+DDS export preserves the original DXGI format, including BC1 sRGB (DX10 header). Store reading checks chunk extents and zero padding; zlib chunks require a complete checksummed stream and the exact declared output size.
+
 PNG export preserves sRGB RGB samples and tags the image as sRGB when the
 texture's DXGI format specifies it. BC4 is exported as grayscale and BC5 as
 red/green, with signed channels mapped from [-1, 1] to [0, 255].
 
-`--window file.json` and `--quads file.json` replace the built-in BC1 tables, so a newer fit can be tried without rebuilding. `tools/import_tables.py` converts fit outputs into the `data/` format.
+`--window file.json` and `--quads file.json` replace the built-in BC1 tables. A quad entry may use `"codes": null` to mark an unavailable rank; all 256 unique symbol IDs are still required. Affected references are refused, never silently approximated. `tools/import_tables.py` converts fit outputs into the `data/` format.
 
 Library (BC1, BC3, BC4, BC5 and BC7):
 
@@ -122,9 +130,12 @@ Python reference (BC1, slow, readable): `python3 -I python/bcpack.py decode-bc1 
 ```bash
 cargo test --release
 python3 -I python/bcpack.py selftest
+python3 -I tests/python_audit.py
+cargo test --no-default-features
+cargo test --no-default-features --features ttpf
 ```
 
-The Rust tests check the Verilog table checksum, that the reciprocal inverse equals exact division for every model and cf, synthetic round trips through the encoder (random symbols, all 16 models, alphabet narrowing, 2- and 3-byte headers, multi-fragment lanes, padding, truncation), that the fast and reference decoders agree clock for clock, the block assembly on a hand-built case, and golden SHA-256 hashes of decoded synthetic output. `tests/pixels.rs` hand-computes BC1/BC3/BC4/BC5 pixels (both BC4 palettes, SNORM, punch-through, BC3's always-opaque colour), decodes hand-built BC7 blocks for modes 0, 4 and 6 plus a flat-endpoint invariant over all 285 BC7 controls, and round-trips synthetic stores through `ttpf-export` PNG/DDS and `scan`. The Python self-test decodes the same synthetic vectors (`tests/vectors/`) and must match. Synthetic tests show the decoder is self-consistent; agreement with hardware comes from the retail checks above.
+The Rust tests check the Verilog table checksum, that the reciprocal inverse equals exact division for every model and cf, synthetic round trips through the encoder (random symbols, all 16 models, alphabet narrowing, 2- and 3-byte headers, multi-fragment lanes, padding, truncation), that the fast and reference decoders agree clock for clock, the block assembly on a hand-built case, and golden SHA-256 hashes of decoded synthetic output. `tests/pixels.rs` hand-computes BC1/BC3/BC4/BC5 pixels (both BC4 palettes, SNORM, punch-through, BC3's always-opaque colour), decodes hand-built BC7 blocks for modes 0, 4 and 6 plus a flat-endpoint invariant over all 285 BC7 controls, and round-trips synthetic stores through `ttpf-export` PNG/DDS and `scan`. The Python self-test decodes the same synthetic vectors (`tests/vectors/`) and must match. Synthetic tests show the decoder is self-consistent; independent SDK agreement is limited to the audit cases described above. Historical diagnostic hashes do not make unknown placeholder output valid.
 
 ## Reproducing
 

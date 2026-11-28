@@ -54,7 +54,9 @@ def _validate_endpoint_value(slot, val):
     limits = (31, 63, 31, 31, 63, 31)
     if not isinstance(val, (list, tuple)) or len(val) != 6:
         raise ValueError(f"window slot {slot}: expected 6 endpoint fields")
-    out = [int(x) for x in val]
+    if any(type(x) is not int for x in val):
+        raise ValueError(f"window slot {slot}: endpoint fields must be integers")
+    out = list(val)
     for i, (x, hi) in enumerate(zip(out, limits)):
         if not (0 <= x <= hi):
             raise ValueError(f"window slot {slot} field {i}: {x} not in 0..={hi}")
@@ -62,7 +64,8 @@ def _validate_endpoint_value(slot, val):
 
 
 def import_window(path):
-    d = json.load(open(path))
+    with open(path, encoding="utf-8") as source:
+        d = json.load(source)
     if "slots" in d and isinstance(d["slots"], list):   # already in our format
         if len(d["slots"]) != 256:
             raise ValueError(f"window slots must have 256 entries, got {len(d['slots'])}")
@@ -112,25 +115,38 @@ def import_window(path):
 
 
 def import_quad(path):
-    d = json.load(open(path))
-    ents = sorted(d["entries"], key=lambda e: e["sym"])
-    assert [e["sym"] for e in ents] == list(range(256))
+    with open(path, encoding="utf-8") as source:
+        d = json.load(source)
+    ents = d["entries"]
+    if not isinstance(ents, list) or len(ents) != 256:
+        raise ValueError("quad table needs 256 entries")
+    if any(not isinstance(e, dict) or type(e.get("sym")) is not int for e in ents):
+        raise ValueError("quad symbols must be integers")
+    ents = sorted(ents, key=lambda e: e["sym"])
+    if [e["sym"] for e in ents] != list(range(256)):
+        raise ValueError("quad symbols must be unique and cover 0..255")
+    pats = set()
+    known = 0
     for e in ents:
         codes = e["codes"]
-        assert len(codes) == 4 and all(isinstance(c, int) and 0 <= c <= 3 for c in codes), (
-            f"bad quad codes for sym {e['sym']}: {codes}"
-        )
-    pats = set(tuple(e["codes"]) for e in ents)
-    assert len(pats) == 256, "not a bijection"
+        if codes is None:
+            continue
+        if not isinstance(codes, list) or len(codes) != 4 or any(type(c) is not int or not 0 <= c <= 3 for c in codes):
+            raise ValueError(f"bad quad codes for sym {e['sym']}")
+        if tuple(codes) in pats:
+            raise ValueError("quad table contains duplicate patterns")
+        pats.add(tuple(codes))
+        known += 1
     out = {
         "format": d["format"],
         "source": d["source"],
-        "bijection": True,
+        "bijection": known == 256,
+        "withdrawn_ranks": [e["sym"] for e in ents if e["codes"] is None],
         "entries": [{k: e[k] for k in ("sym", "codes", "stable_halves", "stable_edgeonly", "margin", "share") if k in e}
                     for e in ents],
     }
     dump(out, os.path.join(ROOT, "data", "bc1_quad_table.json"), "entries")
-    print("quad table: 256 entries, %d stable across halves" % sum(e.get("stable_halves", False) for e in ents))
+    print("quad table: %d known entries, %d stable across halves" % (known, sum(e.get("stable_halves", False) for e in ents)))
 
 
 if __name__ == "__main__":

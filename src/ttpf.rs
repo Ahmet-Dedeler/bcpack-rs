@@ -9,7 +9,7 @@
 //! (whose Gfx10 tiling and mip-tail code this follows):
 //!
 //! * header: `RDS5`, u32 entry count n, u32 virtual size low, u32 (bits 0-7 =
-//!   virtual size high), u32 ETPF offset / 256; chunk table of n u64 entries at 0x18;
+//!   virtual size high), u32 ETPF offset / 256; chunk table of n - 1 u64 entries at 0x18 (n - 2 chunks and a sentinel);
 //! * entry i = (u32 a, u32 b): chunk i starts at file offset `(a & 0x3FFFFFF) << 8`,
 //!   codec `(a >> 24) & 0x3C`, virtual offset `((a >> 30) | (b & 0xFFFFF) << 2) << 12`,
 //!   `b >> 20` trailing zero pad bytes; it runs to entry i + 1 in both spaces;
@@ -41,6 +41,29 @@ pub struct Chunk {
 }
 
 impl Chunk {
+    /// Decode adjacent RDS5 entries without assuming their file is loaded.
+    pub fn from_words(index: usize, a: u32, b: u32, next_a: u32, next_b: u32) -> io::Result<Self> {
+        let file_off = ((a & 0x3ff_ffff) as u64) << 8;
+        let end = ((next_a & 0x3ff_ffff) as u64) << 8;
+        let virtual_at =
+            |a: u32, b: u32| (((a >> 30) as u64) | (((b & 0xfffff) as u64) << 2)) << 12;
+        let vstart = virtual_at(a, b);
+        let vend = virtual_at(next_a, next_b);
+        let pad = (b >> 20) as u64;
+        if end < file_off || vend < vstart || pad > end - file_off {
+            return Err(bad("invalid chunk extent or padding"));
+        }
+        Ok(Self {
+            index,
+            file_off,
+            file_len: end - file_off,
+            pad,
+            vstart,
+            vlen: vend - vstart,
+            codec: ((a >> 24) & 0x3c) as u8,
+        })
+    }
+
     pub fn data_len(&self) -> u64 {
         self.file_len.saturating_sub(self.pad)
     }
@@ -54,6 +77,10 @@ pub struct Texture {
     pub width: u32,
     pub height: u32,
     pub mips: u32,
+    /// Stored non-tail count, one component of the total mip count.
+    pub non_tail: u32,
+    /// Native resource dimension; this exporter supports the 2D value 1.
+    pub dimension: u32,
     pub dxgi: u32,
     pub array_size: u32,
     pub tile_mode: u32,
@@ -87,8 +114,12 @@ impl Store {
         if data.len() < 0x18 || &data[..4] != b"RDS5" {
             return Err(bad("not an RDS5 store"));
         }
-        let n = u32le(&data, 4) as usize;
-        let vsize = u32le(&data, 8) as u64 | ((u32le(&data, 12) as u64 & 0xFF) << 32);
+        let count = u32le(&data, 4) as usize;
+        let n = count
+            .checked_sub(1)
+            .filter(|&n| n >= 1)
+            .ok_or_else(|| bad("chunk table has no sentinel"))?;
+        let vsize = u32le(&data, 8) as u64 | ((u32le(&data, 12) as u64 & 0xFF_FFFF) << 32);
         let etpf_off = (u32le(&data, 16) as u64) << 8;
         let tbl_end = n
             .checked_mul(8)
@@ -102,19 +133,14 @@ impl Store {
         for i in 0..n.saturating_sub(1) {
             let (a, b) = ent(i);
             let (a2, b2) = ent(i + 1);
-            let off = ((a & 0x3FF_FFFF) as u64) << 8;
-            let end = ((a2 & 0x3FF_FFFF) as u64) << 8;
-            let v = (((a >> 30) as u64) | (((b & 0xFFFFF) as u64) << 2)) << 12;
-            let v2 = (((a2 >> 30) as u64) | (((b2 & 0xFFFFF) as u64) << 2)) << 12;
-            chunks.push(Chunk {
-                index: i,
-                file_off: off,
-                file_len: end.saturating_sub(off),
-                pad: (b >> 20) as u64,
-                vstart: v,
-                vlen: v2.saturating_sub(v),
-                codec: ((a >> 24) & 0x3C) as u8,
-            });
+            let c = Chunk::from_words(i, a, b, a2, b2)?;
+            if c.vstart + c.vlen > vsize
+                || c.file_off < tbl_end as u64
+                || c.file_off + c.file_len > data.len() as u64
+            {
+                return Err(bad(format!("chunk {i}: extent outside store")));
+            }
+            chunks.push(c);
         }
         Ok(Store {
             data,
@@ -130,53 +156,82 @@ impl Store {
             .chunks
             .get(i)
             .ok_or_else(|| bad(format!("chunk index {i} out of range")))?;
-        let len = if with_pad { c.file_len } else { c.data_len() };
-        let a = usize::try_from(c.file_off)
-            .map_err(|_| bad(format!("chunk {i} offset overflow")))?;
-        let end_u64 = c
+        if c.pad > c.file_len {
+            return Err(bad(format!("chunk {i}: padding exceeds file range")));
+        }
+        let a = usize::try_from(c.file_off).map_err(|_| bad("chunk offset overflow"))?;
+        let end = c
             .file_off
-            .checked_add(len)
-            .ok_or_else(|| bad(format!("chunk {i} end overflow")))?;
-        let b = usize::try_from(end_u64)
-            .map_err(|_| bad(format!("chunk {i} end overflow")))?;
-        self.data
-            .get(a..b)
-            .ok_or_else(|| bad(format!("chunk {i} past end of file")))
+            .checked_add(c.file_len)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| bad("chunk end overflow"))?;
+        let raw = self
+            .data
+            .get(a..end)
+            .ok_or_else(|| bad(format!("chunk {i} past end of file")))?;
+        let payload = raw.len() - c.pad as usize;
+        if raw[payload..].iter().any(|&b| b != 0) {
+            return Err(bad(format!("chunk {i}: nonzero container padding")));
+        }
+        Ok(if with_pad { raw } else { &raw[..payload] })
     }
 
-    /// Unpacked bytes of a plain (stored or zlib) chunk.
+    /// Exact unpacked bytes of a plain chunk, including zlib stream/checksum validation.
     pub fn plain_chunk(&self, i: usize) -> io::Result<Vec<u8>> {
         let c = self
             .chunks
             .get(i)
-            .ok_or_else(|| bad(format!("chunk index {i} out of range")))?;
-        let vlen = usize::try_from(c.vlen)
-            .map_err(|_| bad(format!("chunk {i}: vlen {} overflow", c.vlen)))?;
-        let raw = self.chunk_bytes(i, true)?;
-        let mut out = match c.codec {
+            .ok_or_else(|| bad("chunk index out of range"))?;
+        let vlen = usize::try_from(c.vlen).map_err(|_| bad("chunk size overflow"))?;
+        let raw = self.chunk_bytes(i, false)?;
+        match c.codec {
             CODEC_ZLIB => {
-                let mut v = Vec::new();
-                flate2::read::ZlibDecoder::new(raw)
-                    .take(c.vlen)
-                    .read_to_end(&mut v)?;
-                v
+                let mut dec = flate2::Decompress::new(true);
+                let mut out = Vec::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    let (before_in, before_out) = (dec.total_in(), dec.total_out());
+                    let status = dec
+                        .decompress(
+                            &raw[before_in as usize..],
+                            &mut buf,
+                            flate2::FlushDecompress::None,
+                        )
+                        .map_err(|e| bad(format!("chunk {i}: {e}")))?;
+                    let produced = (dec.total_out() - before_out) as usize;
+                    if dec.total_out() > c.vlen {
+                        return Err(bad(format!("chunk {i}: zlib output exceeds virtual size")));
+                    }
+                    out.try_reserve(produced).map_err(io::Error::other)?;
+                    out.extend_from_slice(&buf[..produced]);
+                    if status == flate2::Status::StreamEnd {
+                        if out.len() != vlen
+                            || raw[dec.total_in() as usize..].iter().any(|&b| b != 0)
+                        {
+                            return Err(bad(format!(
+                                "chunk {i}: zlib size mismatch or trailing data"
+                            )));
+                        }
+                        return Ok(out);
+                    }
+                    if dec.total_in() == before_in && dec.total_out() == before_out {
+                        return Err(bad(format!("chunk {i}: truncated zlib stream")));
+                    }
+                }
             }
-            CODEC_STORED => raw.to_vec(),
-            x => return Err(bad(format!("chunk {i}: codec {x:#x} is not plain"))),
-        };
-        if out.len() < vlen {
-            return Err(bad(format!(
-                "chunk {i}: {} bytes < vlen {}",
-                out.len(),
-                c.vlen
-            )));
+            CODEC_STORED if raw.len() == vlen => Ok(raw.to_vec()),
+            CODEC_STORED => Err(bad(format!(
+                "chunk {i}: stored length differs from virtual size"
+            ))),
+            x => Err(bad(format!("chunk {i}: codec {x:#x} is not plain"))),
         }
-        out.truncate(vlen);
-        Ok(out)
     }
 
     /// Chunks covering the virtual range [a, b): (chunk, from, to) relative to the chunk.
     pub fn locate(&self, a: u64, b: u64) -> io::Result<Vec<(usize, u64, u64)>> {
+        if a > b || b > self.vsize {
+            return Err(bad("virtual range outside store"));
+        }
         let mut out = Vec::new();
         let mut pos = a;
         while pos < b {
@@ -185,10 +240,14 @@ impl Store {
                 return Err(bad("virtual range before first chunk"));
             }
             let c = &self.chunks[i - 1];
-            if c.vlen == 0 || pos >= c.vstart + c.vlen {
+            let chunk_end = c
+                .vstart
+                .checked_add(c.vlen)
+                .ok_or_else(|| bad("virtual extent overflow"))?;
+            if c.vlen == 0 || pos >= chunk_end {
                 return Err(bad("virtual range not covered"));
             }
-            let end = b.min(c.vstart + c.vlen);
+            let end = b.min(chunk_end);
             out.push((i - 1, pos - c.vstart, end - c.vstart));
             pos = end;
         }
@@ -226,9 +285,11 @@ impl Store {
                     hash: h,
                     width: (d0 & 0x3FFF) + 1,
                     height: ((d0 >> 14) & 0x3FFF) + 1,
-                    mips: (d0 >> 28) + 1,
+                    mips: ((d0 >> 28) + (d1 & 7)).max(1),
+                    non_tail: d1 & 7,
+                    dimension: (d1 >> 21) & 3,
                     dxgi: (d1 & 0x3FF) >> 3,
-                    array_size: ((d1 >> 10) & 0x3FF) + 1,
+                    array_size: ((d1 >> 10) & 0x7FF) + 1,
                     tile_mode: (d1 >> 24) & 0xF,
                     vstart: ((d2 & 0x1F_FFFF) as u64) << 12,
                 }
@@ -335,7 +396,7 @@ pub(crate) fn mip_chain(
     let elem = mode.block_bytes() as u64;
     let pat = block_pattern(mode, tile_mode);
     let is64k = tile_mode == 0;
-    if w == 0 || h == 0 || mips == 0 || mips > 32 {
+    if w == 0 || h == 0 || w > 16384 || h > 16384 || mips == 0 || mips > 32 || tile_mode > 3 {
         return None;
     }
     let (_, _, bw, bh) = tile_lut(pat);
@@ -389,7 +450,9 @@ pub(crate) fn mip_chain(
         let (nx, ny) = (ew.div_ceil(bw), eh.div_ceil(bh));
         let pw = nx.checked_mul(tw)?;
         let ph = ny.checked_mul(th)?;
-        let ln = (nx as u64).checked_mul(ny as u64)?.checked_mul(tile_bytes)?;
+        let ln = (nx as u64)
+            .checked_mul(ny as u64)?
+            .checked_mul(tile_bytes)?;
         let (lw, lh) = px(i);
         levels[i as usize] = Some(Place {
             w: lw,
@@ -407,6 +470,7 @@ pub(crate) fn mip_chain(
 }
 
 /// Stored (tiled) level bytes -> row-major BC1 blocks of the level, cropped.
+/// Panics on invalid input; use [`detile_bc1_checked`] for fallible decoding.
 pub fn detile_bc1(data: &[u8], place: &Place, tile_mode: u32) -> (Vec<u8>, usize, usize) {
     detile(Mode::Bc1, data, place, tile_mode)
 }
@@ -417,10 +481,47 @@ pub(crate) fn detile(
     place: &Place,
     tile_mode: u32,
 ) -> (Vec<u8>, usize, usize) {
+    detile_checked(mode, data, place, tile_mode).expect("invalid tiled mip input")
+}
+
+/// Validate and detile a BC1 level. Unlike detile_bc1, malformed inputs return errors.
+pub fn detile_bc1_checked(
+    data: &[u8],
+    place: &Place,
+    tile_mode: u32,
+) -> io::Result<(Vec<u8>, usize, usize)> {
+    detile_checked(Mode::Bc1, data, place, tile_mode)
+}
+
+pub(crate) fn detile_checked(
+    mode: Mode,
+    data: &[u8],
+    place: &Place,
+    tile_mode: u32,
+) -> io::Result<(Vec<u8>, usize, usize)> {
     let elem = mode.block_bytes();
     let (pwb, phb) = ((place.pw / 4) as usize, (place.ph / 4) as usize);
+    let required = pwb.checked_mul(phb).and_then(|n| n.checked_mul(elem));
+    let (bw, bh) = (place.w.div_ceil(4) as usize, place.h.div_ceil(4) as usize);
+    let (ox, oy) = ((place.ox / 4) as usize, (place.oy / 4) as usize);
+    if tile_mode > 3
+        || place.w == 0
+        || place.h == 0
+        || !place.pw.is_multiple_of(4)
+        || !place.ph.is_multiple_of(4)
+        || !place.ox.is_multiple_of(4)
+        || !place.oy.is_multiple_of(4)
+        || required != Some(data.len())
+        || !ox.checked_add(bw).is_some_and(|x| x <= pwb)
+        || !oy.checked_add(bh).is_some_and(|y| y <= phb)
+    {
+        return Err(bad("invalid tiled mip dimensions, crop or byte length"));
+    }
     let n = data.len() / elem;
     let order = untile_order(n, pwb, phb, block_pattern(mode, tile_mode));
+    if order.iter().any(Option::is_none) {
+        return Err(bad("tiled allocation does not cover its rectangular grid"));
+    }
     let mut lin = vec![0u8; pwb * phb * elem];
     for (i, d) in order.iter().enumerate() {
         if let Some(d) = d {
@@ -433,7 +534,7 @@ pub(crate) fn detile(
     for y in oy..oy + bh {
         out.extend_from_slice(&lin[(y * pwb + ox) * elem..(y * pwb + ox + bw) * elem]);
     }
-    (out, bw, bh)
+    Ok((out, bw, bh))
 }
 
 // ---------------------------------------------------------------------------
@@ -441,18 +542,26 @@ pub(crate) fn detile(
 // ---------------------------------------------------------------------------
 
 /// A DDS file (legacy header, FourCC DXT1) holding one BC1 level.
+/// Caller must supply matching dimensions and block bytes; use [`dds`] for checked output.
 pub fn dds_bc1(blocks: &[u8], w: u32, h: u32) -> Vec<u8> {
     dds_header(blocks, w, h, None)
 }
 
-/// Write mip 0 as DDS. Use the original DXGI type for BC3/4/5/7 and legacy DXT1 for BC1.
+/// Write mip 0 as DDS, preserving DXGI semantics (legacy DXT1 only for BC1_UNORM).
 pub fn dds(blocks: &[u8], w: u32, h: u32, dxgi: u32) -> io::Result<Vec<u8>> {
     let mode = texture_mode(dxgi).ok_or_else(|| bad(format!("unsupported DDS format {dxgi}")))?;
+    let expected = (w as usize)
+        .div_ceil(4)
+        .checked_mul((h as usize).div_ceil(4))
+        .and_then(|n| n.checked_mul(mode.block_bytes()));
+    if w == 0 || h == 0 || expected != Some(blocks.len()) || blocks.len() > u32::MAX as usize {
+        return Err(bad("DDS dimensions and block payload do not match"));
+    }
     Ok(dds_header(
         blocks,
         w,
         h,
-        (mode != Mode::Bc1).then_some(dxgi),
+        (mode != Mode::Bc1 || dxgi != 71).then_some(dxgi),
     ))
 }
 

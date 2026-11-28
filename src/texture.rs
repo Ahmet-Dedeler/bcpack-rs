@@ -22,7 +22,7 @@ pub struct Mip0 {
     pub unfitted_blocks: usize,
 }
 
-/// The BC1 DXGI formats (written as legacy DXT1 DDS, not a DX10 header).
+/// The BC1 DXGI formats. Only BC1_UNORM uses a legacy DXT1 DDS header.
 pub const BC1_DXGI: [u32; 3] = [70, 71, 72];
 
 /// Decode mip 0 of texture `tex` in `store`: plain chunks are inflated, BCPack
@@ -36,10 +36,10 @@ pub fn texture_mip0(
     let err = |m: String| io::Error::new(io::ErrorKind::InvalidData, m);
     let mode = ttpf::texture_mode(tex.dxgi)
         .ok_or_else(|| err(format!("unsupported DXGI format {}", tex.dxgi)))?;
-    if tex.array_size != 1 || tex.tile_mode > 3 {
+    if tex.dimension != 1 || tex.array_size != 1 || tex.tile_mode > 3 {
         return Err(err(format!(
-            "texture {}: unsupported texture layout (dxgi {}, array {}, tile mode {})",
-            tex.index, tex.dxgi, tex.array_size, tex.tile_mode
+            "texture {}: unsupported texture layout (dxgi {}, array {}, tile mode {}, dimension {})",
+            tex.index, tex.dxgi, tex.array_size, tex.tile_mode, tex.dimension
         )));
     }
     let (levels, _) = ttpf::mip_chain(mode, tex.tile_mode, tex.width, tex.height, tex.mips)
@@ -83,9 +83,12 @@ pub fn texture_mip0(
                 )))
             }
         };
-        gfx10.extend_from_slice(&bytes[f as usize..e as usize]);
+        let range = bytes
+            .get(f as usize..e as usize)
+            .ok_or_else(|| err(format!("chunk {ci}: decoded range exceeds output")))?;
+        gfx10.extend_from_slice(range);
     }
-    let (blocks, bw, bh) = ttpf::detile(mode, &gfx10, p0, tex.tile_mode);
+    let (blocks, bw, bh) = ttpf::detile_checked(mode, &gfx10, p0, tex.tile_mode)?;
     Ok(Mip0 {
         blocks,
         bw,
