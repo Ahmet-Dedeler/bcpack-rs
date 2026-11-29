@@ -706,6 +706,14 @@ struct FastLane {
 }
 
 impl FastLane {
+    /// Whether this lane's next clock is a plain one for the burst (see
+    /// there): it will not take the last byte of its fragment, and in DRAIN
+    /// its state is still above L.
+    #[inline(always)]
+    fn plain_next(&self, draining: bool) -> bool {
+        !((self.in_rem < 2 && self.p1 < L) || (draining && self.p1 == L))
+    }
+
     #[inline(always)]
     fn need_byte(&self) -> bool {
         !self.ib_full
@@ -797,24 +805,42 @@ pub fn decode_lanes_fast(
     // A done lane stays in lockstep until it hands off its final symbol.
     let mut pending = (1u32 << n) - 1;
     let mut proc_mask = 0u32;
+    // Lanes in DRAINING: their fragment's bytes are all taken and symbols
+    // still come out of the state. In retail chunks a few lanes are here on
+    // most clocks, so the burst below has to carry them too.
+    let mut drain_mask = 0u32;
     let mut needs = 0u32;
     let mut full = 0u32;
 
     while cycle < max_cycles {
-        // Steady-state PROC burst: while every pending lane is in PROC with at
-        // least 2 payload bytes and 2 symbols remaining and a full feed window
-        // available, no lane can change state or finish during the burst.
-        if pending != 0 && proc_mask == pending {
+        // Steady-state burst. A clock is plain (no lane changes state or
+        // finishes in it) when every pending lane is in PROC or DRAIN, has at
+        // least 2 symbols left, and will not end its fragment: a PROC lane
+        // ends it by taking its last byte, a DRAIN lane (no bytes left,
+        // symbols still coming out of the state) by reaching L or below. In
+        // retail chunks lanes sit for long stretches with one byte left and
+        // the state above L, or in DRAIN, so both count as plain here; the
+        // lane's step is the same in all three cases (`take` is false above
+        // L). Whether the next clock stays plain is decided by the data, so
+        // each lane says so after its step and the burst stops with the
+        // clock after which one cannot go on; the general path below then
+        // makes the transition.
+        if pending != 0 && (proc_mask | drain_mask) & pending == pending {
             let mut min_rem = u32::MAX;
             for i in lane_indices(pending) {
                 let ln = &lanes[i];
-                min_rem = min_rem.min(ln.in_rem).min(ln.out_rem);
+                min_rem = min_rem.min(if ln.plain_next(drain_mask >> i & 1 != 0) {
+                    ln.out_rem
+                } else {
+                    0
+                });
             }
             let avail_feeds = (len - pos) / FEED_WINDOW;
             let burst = (min_rem.saturating_sub(1) as usize)
                 .min(avail_feeds)
                 .min((max_cycles - cycle) as usize);
             if burst > 0 {
+                let mut stop = false;
                 for _ in 0..burst {
                     let blocked = full & slots;
                     let mut requests = needs & !blocked;
@@ -858,6 +884,7 @@ pub fn decode_lanes_fast(
                         } else {
                             ln.p1 = x;
                         }
+                        stop |= !ln.plain_next((drain_mask >> i) & 1 != 0);
                     }
                     if slots & pending == pending {
                         slots = 0;
@@ -868,10 +895,16 @@ pub fn decode_lanes_fast(
                     } else if cycle - last_change > 64 {
                         return Err(DecodeError::NoProgress { consumed: pos });
                     }
+                    if stop {
+                        break;
+                    }
                 }
                 for i in lane_indices(pending) {
                     let bit = 1u32 << i;
-                    lanes[i].ib_full = (needs & bit) == 0;
+                    // A DRAIN lane asks for no byte and keeps its buffer flag.
+                    if proc_mask & bit != 0 {
+                        lanes[i].ib_full = (needs & bit) == 0;
+                    }
                     lanes[i].sym_full = (full & bit) != 0;
                 }
                 continue;
@@ -915,6 +948,9 @@ pub fn decode_lanes_fast(
                     }
                     transition(ln, x);
                     proc_mask &= !(1u32 << i);
+                    if ln.state == DRAIN {
+                        drain_mask |= 1u32 << i;
+                    }
                 }
                 DRAIN => {
                     let x = decode_step(ln, false, &mut symbols);
@@ -923,6 +959,7 @@ pub fn decode_lanes_fast(
                         continue;
                     }
                     transition(ln, x);
+                    drain_mask &= !(1u32 << i);
                 }
                 _ => {
                     ln.sym_full = false;
