@@ -17,14 +17,19 @@ Source is offered under `MIT OR Apache-2.0`. The repository contains no game dat
 | Part | Status |
 |---|---|
 | Entropy layer (rANS) | **Exact.** Microsoft's MDU tables from the public [`silicon-rans`](https://github.com/microsoft/silicon-rans) Verilog (MIT), a clock-for-clock port of its lane decoder, bytes fed in lane order (8 per clock) with all lanes (12 or 16) in lockstep. Every lane must consume exactly its byte budget and end in a legal state, so a wrong rule fails loudly |
-| BC1 (`bcpack::bc1`, CLI, Python) | Endpoint prediction and index reconstruction; 252 bundled quadrant ranks available. Ranks 229, 235, 247 and 248 were withdrawn after independent SDK disagreement. Affected chunks refuse unless the caller supplies a validated codebook. Pre-chunk index histories remain unknown. |
+| BC1 (`bcpack::bc1`, CLI, Python) | Complete bundled endpoint/index presets and all 256 quadrant ranks, including corrected ranks 229, 235, 247 and 248. Rust and Python reconstruct pre-chunk index references; incomplete caller overrides still refuse affected chunks. |
 | BC3, BC4, BC5 (`bcpack::bcn`) | Block reconstruction and bundled pair/quadrant/dictionary tables. The audit compared 3 BC3, 77 BC4 and 13 BC5 chunks byte for byte with independent SDK results; all agreed. |
 | BC7 (`bcpack::bc7`) | Block reconstruction, controls and dictionary support. All 28 replayed audit chunks agreed byte for byte with independent SDK results. Unknown controls or dictionary precision cause refusal. |
 | BC6H (`bcpack::bc6h`) | Native reconstruction of all 14 modes, endpoint/index prediction and bundled histories. DDS preserves unsigned/signed HDR; PNG produces a tone-mapped preview. [Setup and validation](docs/findings/bc6h.md). |
 
-### Current audit
+### Current checks
 
-The audit replayed 127 existing game-chunk identities without changing their frozen roles: 123 decoded with bundled tables and matched independent SDK hashes; one BC1 chunk matched with a private SDK-derived `--quads` override; three BC6H chunks were unsupported in that initial audit. Native BC6H reconstruction and its separate validation are documented in [BC6H support](docs/findings/bc6h.md). It also probes all 256 BC1 ranks in each of four quadrant lanes. See [audit methods and limitations](docs/findings/audit.md). No game data is included.
+Bundled defaults matched the reference hashes for **444 game chunks**: 392 frozen
+chunk identities plus 52 additional BC1 samples across 52 pools. Full-chain DDS
+exports matched gta6x for **22 BCPack-backed textures / 188 mips**, covering all six
+formats. Selected lower-mip exports matched too. No tables were fitted or
+validation splits changed. See [texture-export validation](docs/findings/texture-export.md)
+and the [initial decoder audit](docs/findings/audit.md). No game data is included.
 
 High-level `decode` / `decode_chunk` and exports refuse unknown dependencies. Low-level `assemble` remains a diagnostic API: callers must inspect its unknown counts before using the bytes.
 
@@ -72,17 +77,29 @@ bcpack decode-bc5 chunk.bin 4096 out.bc5        # decode-bc3, decode-bc4 and dec
 bcpack symbols --format bc5 chunk.bin 4096      # one line per lane (default format: bc1)
 bcpack ttpf-export pool.ttpf 318 out.png        # mip 0 decoded + detiled to RGBA8 PNG
 bcpack scan --jobs 8 --every 10 pools/*.ttpf    # sample every 10th eligible chunk per format per store
-bcpack ttpf-export pool.ttpf 318 out.dds        # mip 0, preserving its native BCn format
+bcpack ttpf-export pool.ttpf 318 out.dds        # all declared mips, native BCn blocks
+bcpack ttpf-export --mip 2 pool.ttpf 318 mip2.dds # selected mip as a one-level DDS
+bcpack ttpf-export --mip 2 pool.ttpf 318 mip2.png # selected mip preview
 bcpack bench --format bc7 chunk.bin 4096        # single-core speed (default format: bc1)
 ```
 
-DDS export preserves the original DXGI format, including BC1 sRGB (DX10 header). Store reading checks chunk extents and zero padding; zlib chunks require a complete checksummed stream and the exact declared output size.
+DDS export includes every declared mip in largest-to-smallest order and preserves
+the original DXGI format, including sRGB, signed channels and HDR. PNG defaults
+to mip 0; `--mip N` selects one level for either output. Missing lower levels
+cause an error; they are never synthesized. Export currently supports single-slice
+2D BC textures with tile modes 0–3; arrays, cubemaps and volumes are refused.
+
+Pool files are read with seeks instead of being loaded in full. Texture decoding
+shares a 64 MiB byte-bounded chunk cache, including shared mip tails. Store reading
+checks chunk extents and zero padding; zlib chunks require a complete checksummed
+stream and the exact declared output size. See [texture export](docs/findings/texture-export.md)
+for the library API, memory behavior and validation.
 
 PNG export preserves sRGB RGB samples and tags the image as sRGB when the
 texture's DXGI format specifies it. BC4 is exported as grayscale and BC5 as
 red/green, with signed channels mapped from [-1, 1] to [0, 255].
 
-`--window file.json` and `--quads file.json` replace the built-in BC1 tables. A quad entry may use `"codes": null` to mark an unavailable rank; all 256 unique symbol IDs are still required. Affected references are refused, never silently approximated. `tools/import_tables.py` converts fit outputs into the `data/` format.
+`--window file.json` and `--quads file.json` replace the built-in BC1 tables. A quad entry may use `"codes": null` to mark an unavailable rank; all 256 unique symbol IDs are still required. Affected references are refused, never silently approximated. `tools/import_tables.py` converts endpoint/quadrant observations or normalized index histories (`--indices`) into the `data/` format.
 
 ### BC6H tables
 
@@ -98,6 +115,8 @@ bcpack bench --format bc6h chunk.bin 4096
 `--bc6h-tables /path/to/bc6h-tables.json` overrides the bundled histories and
 `BCPACK_BC6H_TABLES`; the environment variable also selects an override. Missing
 entries in a partial override refuse rather than falling back to bundled values.
+Overrides are loaded only when reconstructing BC6H; entropy-only `symbols` and
+commands processing other formats ignore the BC6H table path.
 DDS retains exact HDR blocks (DXGI 94/95/96). PNG is an approximate tone-mapped
 8-bit preview, including signed HDR. See [BC6H details](docs/findings/bc6h.md).
 
@@ -145,7 +164,7 @@ Python reference (BC1, slow, readable): `python3 -I python/bcpack.py decode-bc1 
 - `src/pixels.rs`: BC1/BC3/BC4/BC5/BC6H/BC7 blocks to RGBA8 pixels (pure Rust, no extra dependencies)
 - `src/encode.rs`: synthetic stream encoder for tests (reverse rANS per fragment, interleaved by replaying the feeder)
 - `src/tables.rs`, `python/bcpack_tables.py`: generated from `mdu_minirans.v` by `tools/gen_tables.py`
-- `data/`: built-in constant tables (`bc1_window.json`, `bc1_quad_table.json`, `bc3.json`, `bc4.json`, `bc5.json`, `bc6h.json`, `bc7.json`)
+- `data/`: built-in constant tables (`bc1_window.json`, `bc1_quad_table.json`, `bc1_index_history.json`, `bc3.json`, `bc4.json`, `bc5.json`, `bc6h.json`, `bc7.json`)
 - `python/bcpack.py`: BC1 reference decoder, pure Python
 
 ## Tests
@@ -153,6 +172,7 @@ Python reference (BC1, slow, readable): `python3 -I python/bcpack.py decode-bc1 
 ```bash
 cargo test --locked --release
 python3 -I tests/bc6h_replay.py
+python3 -I tests/texture_replay.py
 python3 -I python/bcpack.py selftest
 python3 -I tests/python_audit.py
 cargo test --no-default-features

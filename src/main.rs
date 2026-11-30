@@ -19,8 +19,8 @@ Usage:
       in stream order (= stored Gfx10 tile order).
   bcpack symbols [--format FORMAT] <chunk.bin> <blocks>
       Print the decoded lane symbol streams, one line per lane.
-  bcpack ttpf-export <store.ttpf> <texture_index> <out.dds|out.png>
-      Decode and detile mip 0 to DDS or PNG (BC1, BC3, BC4, BC5, BC6H, BC7).
+  bcpack ttpf-export [--mip N] <store.ttpf> <texture_index> <out.dds|out.png>
+      DDS: all mips by default; PNG: mip 0. --mip selects one level for either output.
   bcpack scan [--jobs N] [--every K] [--max-blocks N] [--emit DIR] <store.ttpf>...
       Sample every K-th chunk within each supported format and report convergence and speed.
   bcpack bench [--format FORMAT] <chunk.bin> <blocks> [seconds]
@@ -43,11 +43,13 @@ struct Opts {
     format: Mode,
     window: bc1::Window,
     quads: bc1::QuadTable,
-    bc6h_tables: Option<bc6h::Tables>,
+    bc6h_path: Option<PathBuf>,
+    bc6h_tables: std::sync::OnceLock<bc6h::Tables>,
     jobs: usize,
     every: usize,
     max_blocks: usize,
     emit: Option<PathBuf>,
+    mip: Option<u32>,
 }
 
 fn parse(command: &str, args: &[String]) -> Opts {
@@ -56,11 +58,13 @@ fn parse(command: &str, args: &[String]) -> Opts {
         format: Mode::Bc1,
         window: bc1::Window::default_table(),
         quads: bc1::QuadTable::default_table(),
-        bc6h_tables: None,
+        bc6h_path: None,
+        bc6h_tables: std::sync::OnceLock::new(),
         jobs: 6,
         every: 1,
         max_blocks: usize::MAX,
         emit: None,
+        mip: None,
     };
     let mut bc6h_path = std::env::var_os("BCPACK_BC6H_TABLES").map(PathBuf::from);
     let mut i = 0;
@@ -84,6 +88,13 @@ fn parse(command: &str, args: &[String]) -> Opts {
                 } else {
                     supported_mode(&val(i))
                 };
+                i += 2;
+            }
+            "--mip" => {
+                if command != "ttpf-export" {
+                    die("--mip applies to ttpf-export");
+                }
+                o.mip = Some(val(i).parse().unwrap_or_else(|_| die("bad --mip")));
                 i += 2;
             }
             "--bc6h-tables" => {
@@ -128,19 +139,30 @@ fn parse(command: &str, args: &[String]) -> Opts {
             }
         }
     }
-    if let Some(path) = bc6h_path {
-        use std::io::Read;
-        let file = std::fs::File::open(&path).unwrap_or_else(|e| die(e));
-        let mut text = String::new();
-        file.take(1024 * 1024 + 1)
-            .read_to_string(&mut text)
-            .unwrap_or_else(|e| die(e));
-        if text.len() > 1024 * 1024 {
-            die("BC6H table file exceeds size limit");
-        }
-        o.bc6h_tables = Some(bc6h::Tables::from_json(&text).unwrap_or_else(|e| die(e)));
-    }
+    o.bc6h_path = bc6h_path;
     o
+}
+
+impl Opts {
+    /// Resolve overrides only when the operation actually reconstructs BC6H.
+    fn bc6h_tables_for(&self, mode: Mode) -> Option<&bc6h::Tables> {
+        if mode != Mode::Bc6h {
+            return None;
+        }
+        let path = self.bc6h_path.as_ref()?;
+        Some(self.bc6h_tables.get_or_init(|| {
+            use std::io::Read;
+            let file = std::fs::File::open(path).unwrap_or_else(|e| die(e));
+            let mut text = String::new();
+            file.take(1024 * 1024 + 1)
+                .read_to_string(&mut text)
+                .unwrap_or_else(|e| die(e));
+            if text.len() > 1024 * 1024 {
+                die("BC6H table file exceeds size limit");
+            }
+            bc6h::Tables::from_json(&text).unwrap_or_else(|e| die(e))
+        }))
+    }
 }
 
 fn read(path: &str) -> Vec<u8> {
@@ -192,7 +214,7 @@ fn cmd_decode(o: &Opts, mode: Mode) {
         blocks,
         &o.window,
         &o.quads,
-        o.bc6h_tables.as_ref(),
+        o.bc6h_tables_for(mode),
     )
     .unwrap_or_else(|e| die(e));
     std::fs::write(out, &r.blocks).unwrap_or_else(|e| die(e));
@@ -242,14 +264,19 @@ fn cmd_export(o: &Opts) {
     let png = out.to_ascii_lowercase().ends_with(".png");
     let (mode, signed) = bcpack::pixels::mode_from_dxgi(tex.dxgi)
         .unwrap_or_else(|| die(format!("unsupported DXGI format {}", tex.dxgi)));
-    let m = bcpack::texture_mip0_with_bc6h_tables(
-        &store,
-        tex,
-        &o.window,
-        &o.quads,
-        o.bc6h_tables.as_ref(),
-    )
-    .unwrap_or_else(|e| die(e));
+    if !png && !out.to_ascii_lowercase().ends_with(".dds") {
+        die("output must end in .dds or .png");
+    }
+    let mut decoder = bcpack::TextureDecoder::new(&store, &o.window, &o.quads)
+        .with_bc6h_tables(o.bc6h_tables_for(mode));
+    let levels = if png || o.mip.is_some() {
+        vec![decoder
+            .mip(tex, o.mip.unwrap_or(0))
+            .unwrap_or_else(|e| die(e))]
+    } else {
+        decoder.mips(tex).unwrap_or_else(|e| die(e))
+    };
+    let m = &levels[0];
     let bytes = if png {
         let rgba = bcpack::pixels::blocks_to_rgba(
             mode,
@@ -264,16 +291,18 @@ fn cmd_export(o: &Opts) {
         let srgb = matches!(tex.dxgi, 72 | 78 | 94..=96 | 99);
         ttpf::png_rgba_with_srgb(&rgba, m.width, m.height, srgb).unwrap_or_else(|e| die(e))
     } else {
-        ttpf::dds(&m.blocks, m.width, m.height, tex.dxgi).unwrap_or_else(|e| die(e))
+        let slices: Vec<&[u8]> = levels.iter().map(|m| m.blocks.as_slice()).collect();
+        ttpf::dds_mips(&slices, m.width, m.height, tex.dxgi).unwrap_or_else(|e| die(e))
     };
     std::fs::write(out, bytes).unwrap_or_else(|e| die(e));
     eprintln!(
-        "texture {ti}: {}x{} {}, {} BCPack chunk(s), {} blocks depend on unfitted table entries",
+        "texture {ti}: {}x{} {}, {} mip(s), {} BCPack chunk(s), {} cache hit(s)",
         m.width,
         m.height,
         mode.name().to_ascii_uppercase(),
-        m.bcpack_chunks,
-        m.unfitted_blocks
+        levels.len(),
+        decoder.bcpack_chunks,
+        decoder.cache_hits
     );
 }
 
@@ -389,11 +418,11 @@ fn cmd_scan(o: &Opts) {
                 let s = Instant::now();
                 let r = decode_chunk_with_bc6h_tables(
                     mode,
-                    raw,
+                    &raw,
                     blocks,
                     &o.window,
                     &o.quads,
-                    o.bc6h_tables.as_ref(),
+                    o.bc6h_tables_for(mode),
                 );
                 match r {
                     Ok(out) => {
@@ -564,7 +593,7 @@ fn cmd_bench(o: &Opts) {
             blocks,
             &o.window,
             &o.quads,
-            o.bc6h_tables.as_ref(),
+            o.bc6h_tables_for(o.format),
         )
         .unwrap_or_else(|e| die(e))
     };

@@ -346,9 +346,11 @@ fn golden_hashes() {
         let (stream, _) = encode::synthetic_bc1(seed, blocks, 500);
         // Historical hashes describe diagnostic assembly with unknown index presets.
         let lanes = bc1::decode_symbols(&stream, blocks).unwrap();
-        let out = bc1::assemble(&lanes, &w, &q);
+        let out = bc1::assemble_with_history(&lanes, &w, &q, &bc1::IndexHistory::empty());
         assert!(out.unfitted_blocks > 0);
-        assert!(bc1::decode(&stream, blocks, &w, &q).is_err());
+        assert!(
+            bc1::decode_with_history(&stream, blocks, &w, &q, &bc1::IndexHistory::empty()).is_err()
+        );
         got.push(format!(
             "{seed}:{blocks}:{}",
             hex(&Sha256::digest(&out.blocks))
@@ -380,7 +382,7 @@ fn default_tables_load() {
             assert!(seen.insert(*c), "known codebook entries must be distinct");
         }
     }
-    assert_eq!(q.known.iter().filter(|&&known| known).count(), 252);
+    assert_eq!(q.known.iter().filter(|&&known| known).count(), 256);
     // symbols 0-3 are the uniform quadrants, code = sym ^ 2 (measured exactly)
     for (s, code) in q.codes.iter().take(4).enumerate() {
         assert_eq!(*code, [(s ^ 2) as u8; 4]);
@@ -395,9 +397,11 @@ fn python_vectors() {
         let (stream, syms) = encode::synthetic_bc1(seed, blocks, 150);
         // Historical hashes describe diagnostic assembly with unknown index presets.
         let lanes = bc1::decode_symbols(&stream, blocks).unwrap();
-        let out = bc1::assemble(&lanes, &w, &q);
+        let out = bc1::assemble_with_history(&lanes, &w, &q, &bc1::IndexHistory::empty());
         assert!(out.unfitted_blocks > 0);
-        assert!(bc1::decode(&stream, blocks, &w, &q).is_err());
+        assert!(
+            bc1::decode_with_history(&stream, blocks, &w, &q, &bc1::IndexHistory::empty()).is_err()
+        );
         let path = format!(
             "{}/tests/vectors/synthetic_{seed}.json",
             env!("CARGO_MANIFEST_DIR")

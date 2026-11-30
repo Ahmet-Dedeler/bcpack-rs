@@ -3,11 +3,11 @@
 # Source: https://github.com/Ahmet-Dedeler/bcpack-rs
 # SPDX-License-Identifier: MIT OR Apache-2.0
 # If you copy, vendor or port this file, keep this header and credit bcpack-rs in your README.
-"""Refresh the decoder's two fitted data tables from the research outputs.
+"""Refresh BC1 endpoint, quadrant or index-history tables from JSON inputs.
 
-usage: python3 -I tools/import_tables.py [--window WINDOW.json] [--quad QUAD.json]
+usage: python3 -I tools/import_tables.py [--window WINDOW.json] [--quad QUAD.json] [--indices INDICES.json]
 
-At least one of the two options is required; the other table is left as is.
+At least one option is required; omitted tables are left as is.
 
   data/bc1_window.json      256-slot preset endpoint window (see docs/BCPACK_SPEC.md 5.3)
   data/bc1_quad_table.json  256-entry index-lane codebook (docs/BCPACK_SPEC.md 5.4)
@@ -149,11 +149,29 @@ def import_quad(path):
     print("quad table: %d known entries, %d stable across halves" % (known, sum(e.get("stable_halves", False) for e in ents)))
 
 
+def import_indices(path):
+    with open(path, encoding="utf-8") as source:
+        d = json.load(source)
+    slots = d.get("slots") if isinstance(d, dict) else None
+    if not isinstance(slots, list) or len(slots) != 256:
+        raise ValueError("index history needs 256 slots")
+    for row in slots:
+        if row is not None and (not isinstance(row, list) or len(row) != 16 or
+                                any(type(v) is not int or not 0 <= v <= 3 for v in row)):
+            raise ValueError("index history rows need 16 integer line positions in 0..3")
+    dump({"format": d["format"], "source": d["source"], "slots": slots},
+         os.path.join(ROOT, "data", "bc1_index_history.json"), "slots")
+    print("index history: %d / 256 slots available" % sum(row is not None for row in slots))
+
+
 if __name__ == "__main__":
-    w, q = arg("--window", None), arg("--quad", None)
-    if w is None and q is None:
+    w, q, ix = arg("--window", None), arg("--quad", None), arg("--indices", None)
+    if w is None and q is None and ix is None:
         sys.exit(__doc__)
     if w:
         import_window(w)
     if q:
         import_quad(q)
+
+    if ix:
+        import_indices(ix)

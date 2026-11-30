@@ -22,12 +22,13 @@
 //! index residuals come from the four quadrant patterns of a fixed codebook
 //! ([`QuadTable`]); each pixel's residual is added, along the endpoint line
 //! and modulo 4, to the same pixel of block `i - x`. An index reference
-//! before block 0 has no known table here: it reads zero and the block is
-//! counted in [`Bc1Output::unfitted_blocks`]. Blocks come out in stream order, which is the stored Gfx10
+//! before block 0 reads [`IndexHistory`], using the same ring-slot addressing.
+//! Blocks come out in stream order, which is the stored Gfx10
 //! tile order of the texture.
 
 use crate::rans::{DecodeError, LaneOutput};
 use serde_json::Value;
+use std::sync::OnceLock;
 
 /// Verilog `alphabet_bits` (symbol width - 1) of the 12 BC1 lanes.
 pub const BC1_ALPHABET_BITS: [u8; 12] = [7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7];
@@ -88,6 +89,58 @@ impl Window {
 
     pub fn fitted_count(&self) -> usize {
         self.fitted.iter().filter(|&&f| f).count()
+    }
+}
+
+/// Pre-chunk index history in endpoint-line order, addressed by `(block - distance) & 255`.
+#[derive(Clone, Debug)]
+pub struct IndexHistory {
+    pub lines: [u32; 256],
+    pub known: [bool; 256],
+}
+
+impl IndexHistory {
+    pub fn empty() -> Self {
+        Self {
+            lines: [0; 256],
+            known: [false; 256],
+        }
+    }
+
+    /// Each slot is null or 16 row-major endpoint-line positions in 0..=3.
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        let v: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let slots = v["slots"]
+            .as_array()
+            .filter(|a| a.len() == 256)
+            .ok_or("index history: need 256 slots")?;
+        let mut out = Self::empty();
+        for (i, row) in slots.iter().enumerate() {
+            if row.is_null() {
+                continue;
+            }
+            let row = row
+                .as_array()
+                .filter(|a| a.len() == 16)
+                .ok_or("index history: need 16 positions per slot")?;
+            for (p, v) in row.iter().enumerate() {
+                let v = v
+                    .as_u64()
+                    .filter(|&v| v < 4)
+                    .ok_or("index history: positions must be integers in 0..=3")?;
+                out.lines[i] |= (v as u32) << (2 * p);
+            }
+            out.known[i] = true;
+        }
+        Ok(out)
+    }
+
+    pub fn default_table() -> &'static Self {
+        static TABLE: OnceLock<IndexHistory> = OnceLock::new();
+        TABLE.get_or_init(|| {
+            Self::from_json(include_str!("../data/bc1_index_history.json"))
+                .expect("embedded BC1 index history")
+        })
     }
 }
 
@@ -205,8 +258,7 @@ pub fn unzigzag(v: u16) -> i32 {
 pub struct Bc1Output {
     /// BC1 blocks, 8 bytes each (c0, c1 little endian, then the index word).
     pub blocks: Vec<u8>,
-    /// Blocks whose reference chain reaches an unfitted window slot (their
-    /// endpoints are probably wrong until the window table is complete).
+    /// Blocks whose endpoint or index dependencies reach an unavailable table entry.
     pub unfitted_blocks: usize,
     /// Number of references that pointed before block 0.
     pub prestart_refs: usize,
@@ -214,6 +266,16 @@ pub struct Bc1Output {
 
 /// Turn the 12 decoded BC1 lanes into BC1 blocks.
 pub fn assemble(lanes: &LaneOutput, window: &Window, quads: &QuadTable) -> Bc1Output {
+    assemble_with_history(lanes, window, quads, IndexHistory::default_table())
+}
+
+/// Diagnostic assembly with explicit histories; inspect `unfitted_blocks` before using output.
+pub fn assemble_with_history(
+    lanes: &LaneOutput,
+    window: &Window,
+    quads: &QuadTable,
+    history: &IndexHistory,
+) -> Bc1Output {
     let n = lanes.target;
     let l0 = lanes.lane(0);
     let l1 = lanes.lane(1);
@@ -264,7 +326,8 @@ pub fn assemble(lanes: &LaneOutput, window: &Window, quads: &QuadTable) -> Bc1Ou
         } else if x <= i {
             (lines[(i - x) & 255], index_tainted[(i - x) & 255])
         } else {
-            (0, true)
+            let slot = (i as isize - x as isize).rem_euclid(256) as usize;
+            (history.lines[slot], !history.known[slot])
         };
         let line = add_lines(codes_to_lines(residual), ref_line);
         lines[i & 255] = line;
@@ -327,8 +390,19 @@ pub fn decode(
     window: &Window,
     quads: &QuadTable,
 ) -> Result<Bc1Output, DecodeError> {
+    decode_with_history(chunk, blocks, window, quads, IndexHistory::default_table())
+}
+
+/// Strict decode with explicit index histories; unavailable dependencies are errors.
+pub fn decode_with_history(
+    chunk: &[u8],
+    blocks: usize,
+    window: &Window,
+    quads: &QuadTable,
+    history: &IndexHistory,
+) -> Result<Bc1Output, DecodeError> {
     let lanes = decode_symbols(chunk, blocks)?;
-    let out = assemble(&lanes, window, quads);
+    let out = assemble_with_history(&lanes, window, quads, history);
     if out.unfitted_blocks != 0 {
         return Err(DecodeError::Invalid(format!(
             "{} BC1 blocks depend on unknown table entries",

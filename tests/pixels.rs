@@ -541,8 +541,8 @@ fn build_store(chunks: &[(Mode, Vec<u8>, u64)], textures: &[StoreTex]) -> Vec<u8
         for t in textures {
             let d0 = ((t.width - 1) & 0x3FFF)
                 | (((t.height - 1) & 0x3FFF) << 14)
-                | (((t.mips - 1) & 0xF) << 28);
-            let d1 = 1 | ((t.dxgi & 0x7F) << 3) | (1 << 21) | ((t.tile_mode & 0xF) << 24);
+                | ((t.mips & 0xF) << 28);
+            let d1 = ((t.dxgi & 0x7F) << 3) | (1 << 21) | ((t.tile_mode & 0xF) << 24);
             let d2 = ((vstarts[t.chunk] >> 12) & 0x1F_FFFF) as u32;
             data.extend_from_slice(&d0.to_le_bytes());
             data.extend_from_slice(&d1.to_le_bytes());

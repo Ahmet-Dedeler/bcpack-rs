@@ -362,6 +362,23 @@ def load_quad_table(path=os.path.join(DATA, "bc1_quad_table.json")):
     return result
 
 
+def load_index_history(path=os.path.join(DATA, "bc1_index_history.json")):
+    with open(path, encoding="utf-8") as handle:
+        d = json.load(handle)
+    slots = d.get("slots") if isinstance(d, dict) else None
+    if not isinstance(slots, list) or len(slots) != 256:
+        raise BCPackError("index history needs 256 slots")
+    result = []
+    for row in slots:
+        if row is None:
+            result.append(None)
+            continue
+        if not isinstance(row, list) or len(row) != 16 or any(type(v) is not int or not 0 <= v <= 3 for v in row):
+            raise BCPackError("index history needs 16 integer positions in 0..3")
+        result.append(sum(v << (2*p) for p,v in enumerate(row)))
+    return result
+
+
 def back_distance(v):
     """Lane 0 symbol -> distance: unzigzag(v) mod 256 (0 = no reference)."""
     return (v >> 1) if not (v & 1) else 255 - (v >> 1)
@@ -447,7 +464,8 @@ def add_index_reference(word, ref_lines):
     return word, lines
 
 
-def assemble_bc1(syms, window, table, fitted=None):
+def assemble_bc1(syms, window, table, fitted=None, index_history=None):
+    if index_history is None: index_history = load_index_history()
     E, endpoint_unknown = _endpoints(syms, window, fitted)
     index_unknown = [False]*len(E)
     masks = quad_masks(table)
@@ -458,14 +476,21 @@ def assemble_bc1(syms, window, table, fitted=None):
         c1 = (e[3] << 11) | (e[4] << 5) | e[5]
         idx = masks[0][syms[8][i]] | masks[1][syms[9][i]] | masks[2][syms[10][i]] | masks[3][syms[11][i]]
         x = syms[1][i] & 255
-        ref = lines[i - x] if 0 < x <= i else 0   # before block 0: no known table, read zero
-        index_unknown[i] = bool(x and (x>i or index_unknown[i-x])) or any(table[syms[lane][i]] is None for lane in range(8,12))
+        if 0 < x <= i:
+            ref, unknown = lines[i-x], index_unknown[i-x]
+        elif x > i:
+            ref = index_history[(i-x)&255]
+            unknown = ref is None
+            ref = ref or 0
+        else:
+            ref, unknown = 0, False
+        index_unknown[i] = unknown or any(table[syms[lane][i]] is None for lane in range(8,12))
         idx, lines[i] = add_index_reference(idx, ref)
         out += struct.pack("<HHI", c0, c1, idx)
     return bytes(out), sum(e or x for e,x in zip(endpoint_unknown,index_unknown))
 
 
-def decode_bc1(chunk, blocks, window=None, table=None):
+def decode_bc1(chunk, blocks, window=None, table=None, index_history=None):
     """BCPack BC1 chunk bytes -> BC1 blocks (8 bytes each, stream / Gfx10 order)."""
     if window is None:
         window, fitted = load_window()
@@ -473,7 +498,7 @@ def decode_bc1(chunk, blocks, window=None, table=None):
         fitted = None
     table = table or load_quad_table()
     syms, _ = decode_symbols(chunk, blocks)
-    data, unknown = assemble_bc1(syms, window, table, fitted)
+    data, unknown = assemble_bc1(syms, window, table, fitted, index_history)
     if unknown:raise BCPackError("%d BC1 blocks depend on unknown table entries" % unknown)
     return data
 
@@ -508,9 +533,9 @@ def selftest():
             win = [tuple((s * 7 + k * 13) % (1 << BC1_ENDPOINT_WIDTHS[k]) for k in range(6)) for s in range(256)]
             tab = [tuple((s >> (2 * k)) & 3 for k in range(4)) for s in range(256)]
             # Frozen hashes include diagnostic placeholders; they are not successful decodes.
-            out, unknown = assemble_bc1(syms, win, tab)
+            out, unknown = assemble_bc1(syms, win, tab, index_history=[None]*256)
             if unknown:
-                try:decode_bc1(chunk,v['blocks'],window=win,table=tab)
+                try:decode_bc1(chunk,v['blocks'],window=win,table=tab,index_history=[None]*256)
                 except BCPackError:pass
                 else:raise AssertionError('unknown history must be refused')
             assert hashlib.sha256(out).hexdigest() == v["bc1_sha256"], fn

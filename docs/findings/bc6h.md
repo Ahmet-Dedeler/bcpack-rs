@@ -18,7 +18,8 @@ predictors are errors. There is no replacement-colour or guessed-preset path.
 - `pixels::bc6h_block_half` returns RGB half-float bit patterns.
   `pixels::bc6h_to_rgba` / `blocks_to_rgba` produce approximate previews.
 - `decode-bc6h`, `symbols`, `scan`, `bench` and `ttpf-export` support BC6H.
-  `--bc6h-tables FILE` overrides `BCPACK_BC6H_TABLES`.
+  `--bc6h-tables FILE` overrides `BCPACK_BC6H_TABLES`. Overrides are loaded only
+  when reconstructing BC6H; `symbols` and non-BC6H operations do not load them.
 
 DDS preserves DXGI 94/95/96 and native HDR blocks. PNG uses a Reinhard tone map
 and a 1/2.2 display transfer, clips negative light to zero, and tags the display
@@ -27,9 +28,10 @@ PNG is intentionally an 8-bit preview. Reserved *ordinary BC6H block modes*
 produce opaque black as the public BC6H format requires. Undefined *BCPack
 control codes* are rejected during reconstruction.
 
-Texture export still follows this crate's existing mip-0, single-slice 2D
-layout restrictions. This work does not add arrays, cubemaps or full-chain DDS.
-The export checks exposed and fixed an existing single-mip layout bug: small
+Texture export now supports full mip-chain DDS and selected-mip DDS/PNG for
+single-slice 2D textures; see [texture export](texture-export.md). Arrays,
+cubemaps and volumes remain unsupported. The BC6H implementation's export
+checks exposed and fixed a single-mip layout bug: small
 allocations can live entirely in the mip tail even if only one mip is exposed.
 Boundary tests cover the tail-fit threshold for 8- and 16-byte BC formats.
 

@@ -81,7 +81,14 @@ fn high_level_decoders_refuse_unknown_tables_and_controls() {
     assert!(bcpack::decode_chunk(Mode::Bc1, &stream(Mode::Bc1, s), 1, &w, &quads()).is_err());
     let mut s = rows(Mode::Bc1, 1);
     s[1][0] = 1;
-    assert!(bc1::decode(&stream(Mode::Bc1, s), 1, &window(), &quads()).is_err());
+    assert!(bc1::decode_with_history(
+        &stream(Mode::Bc1, s),
+        1,
+        &window(),
+        &quads(),
+        &bc1::IndexHistory::empty()
+    )
+    .is_err());
     for mode in [Mode::Bc3, Mode::Bc4, Mode::Bc5] {
         let raw = stream(mode, rows(mode, 1));
         assert!(bcn::decode(
@@ -329,10 +336,10 @@ mod store {
 }
 
 #[test]
-fn withdrawn_bc1_quadrants_refuse_and_propagate_only_indices() {
-    let q = bc1::QuadTable::default_table();
+fn missing_bc1_quadrants_refuse_and_propagate_only_indices() {
+    let mut q = bc1::QuadTable::default_table();
     for rank in [229, 235, 247, 248] {
-        assert!(!q.known[rank]);
+        q.known[rank] = false;
         let mut s = rows(Mode::Bc1, 3);
         s[8][0] = rank as u16;
         // Block 1 refers only to block 0's index, block 2 only to its endpoint.

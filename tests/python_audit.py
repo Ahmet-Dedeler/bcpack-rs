@@ -31,7 +31,7 @@ class ReferenceAudit(unittest.TestCase):
         w=[(0,)*6]*256;table=[(0,)*4]*256;s=[[0]*2 for _ in range(12)]
         self.assertEqual(len(bc.decode_bc1(encode(s),2,window=w,table=table)),16)
         s[1][0]=1
-        with self.assertRaises(bc.BCPackError):bc.decode_bc1(encode(s),2,window=w,table=table)
+        with self.assertRaises(bc.BCPackError):bc.decode_bc1(encode(s),2,window=w,table=table,index_history=[None]*256)
         s[1][0]=0;s[0][0]=1
         with patch.object(bc,'load_window',return_value=(w,[False]*256)):
             with self.assertRaises(bc.BCPackError):bc.decode_bc1(encode(s),2,table=table)
@@ -67,6 +67,24 @@ class ReferenceAudit(unittest.TestCase):
         s=[[0]*4 for _ in range(12)];s[0][0]=1
         s[0][2]=3;s[1][2]=2;s[0][3]=4
         _,n=bc.assemble_bc1(s,w,table,known);self.assertEqual(n,1)
+
+    def test_index_presets_and_invalid_shapes(self):
+        slots=bc.load_index_history()
+        self.assertEqual(len(slots),256)
+        self.assertTrue(all(v is not None for v in slots))
+        rows=[[0]*4 for _ in range(12)];rows[1]=[3,2,1,3]
+        window=[(0,)*6]*256;table=[(0,)*4]*256
+        history=[None]*256;history[253]=0x55555555;history[255]=0xaaaaaaaa
+        output,unknown=bc.assemble_bc1(rows,window,table,index_history=history)
+        self.assertEqual(unknown,0)
+        words=[int.from_bytes(output[i+4:i+8],"little")for i in range(0,len(output),8)]
+        self.assertEqual(words,[0xaaaaaaaa,0xffffffff,0xffffffff,0xaaaaaaaa])
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"index.json"
+            for bad in [[],[None]*255,[[True]*16]*256,[[4]*16]*256]:
+                path.write_text(json.dumps({"slots":bad}))
+                with self.assertRaises(bc.BCPackError):bc.load_index_history(path)
+
 
 
 class ImportTests(unittest.TestCase):

@@ -17,9 +17,11 @@
 //! * ETPF index: `ETPF`, count at +8, then 16-byte descriptors and 8-byte hashes.
 
 use crate::format::Mode;
+use std::borrow::Cow;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Mutex;
 
 pub use crate::pixels::{bc1_palette, bc1_to_rgba};
 
@@ -87,9 +89,16 @@ pub struct Texture {
     pub vstart: u64,
 }
 
-/// An opened store (whole file in memory via a read).
+enum Source {
+    Memory(Vec<u8>),
+    File(Mutex<File>),
+}
+
+/// An RDS5 store. `open` reads metadata and seeks for chunks; `from_bytes` owns a memory image.
+/// File-backed stores synchronize only seek/read operations, allowing parallel decoding.
 pub struct Store {
-    pub data: Vec<u8>,
+    source: Source,
+    file_len: u64,
     pub vsize: u64,
     pub chunks: Vec<Chunk>,
     pub etpf_off: u64,
@@ -105,53 +114,99 @@ fn bad(msg: impl Into<String>) -> io::Error {
 
 impl Store {
     pub fn open(path: &Path) -> io::Result<Store> {
-        let mut data = Vec::new();
-        File::open(path)?.read_to_end(&mut data)?;
-        Store::from_bytes(data)
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
+        Self::from_source(Source::File(Mutex::new(file)), len)
     }
 
     pub fn from_bytes(data: Vec<u8>) -> io::Result<Store> {
-        if data.len() < 0x18 || &data[..4] != b"RDS5" {
+        let len = data.len() as u64;
+        Self::from_source(Source::Memory(data), len)
+    }
+
+    pub fn is_file_backed(&self) -> bool {
+        matches!(self.source, Source::File(_))
+    }
+
+    /// Read exactly one checked physical range. Truncated files fail at read time.
+    fn read_range(&self, at: u64, len: usize) -> io::Result<Cow<'_, [u8]>> {
+        if at
+            .checked_add(len as u64)
+            .is_none_or(|end| end > self.file_len)
+        {
+            return Err(bad("physical range outside store"));
+        }
+        match &self.source {
+            Source::Memory(data) => {
+                let at = usize::try_from(at).map_err(|_| bad("file offset overflow"))?;
+                Ok(Cow::Borrowed(&data[at..at + len]))
+            }
+            Source::File(file) => {
+                let mut out = Vec::new();
+                out.try_reserve_exact(len).map_err(io::Error::other)?;
+                out.resize(len, 0);
+                let mut file = file
+                    .lock()
+                    .map_err(|_| io::Error::other("store lock poisoned"))?;
+                file.seek(SeekFrom::Start(at))?;
+                file.read_exact(&mut out)?;
+                Ok(Cow::Owned(out))
+            }
+        }
+    }
+
+    fn from_source(source: Source, file_len: u64) -> io::Result<Self> {
+        let mut store = Self {
+            source,
+            file_len,
+            vsize: 0,
+            chunks: vec![],
+            etpf_off: 0,
+        };
+        let header = store.read_range(0, 0x18)?;
+        if &header[..4] != b"RDS5" {
             return Err(bad("not an RDS5 store"));
         }
-        let count = u32le(&data, 4) as usize;
-        let n = count
+        let n = (u32le(&header, 4) as usize)
             .checked_sub(1)
             .filter(|&n| n >= 1)
             .ok_or_else(|| bad("chunk table has no sentinel"))?;
-        let vsize = u32le(&data, 8) as u64 | ((u32le(&data, 12) as u64 & 0xFF_FFFF) << 32);
-        let etpf_off = (u32le(&data, 16) as u64) << 8;
-        let tbl_end = n
+        let vsize = u32le(&header, 8) as u64 | ((u32le(&header, 12) as u64 & 0xFF_FFFF) << 32);
+        let etpf_off = (u32le(&header, 16) as u64) << 8;
+        let tbl_len = n
             .checked_mul(8)
-            .and_then(|bytes| 0x18usize.checked_add(bytes))
             .ok_or_else(|| bad("chunk table size overflow"))?;
-        if tbl_end > data.len() {
-            return Err(bad("chunk table past end of file"));
-        }
-        let ent = |i: usize| (u32le(&data, 0x18 + 8 * i), u32le(&data, 0x1C + 8 * i));
-        let mut chunks = Vec::with_capacity(n.saturating_sub(1));
-        for i in 0..n.saturating_sub(1) {
+        let tbl_end = 0x18u64
+            .checked_add(tbl_len as u64)
+            .ok_or_else(|| bad("chunk table size overflow"))?;
+        let table = store.read_range(0x18, tbl_len)?;
+        let ent = |i: usize| (u32le(&table, 8 * i), u32le(&table, 8 * i + 4));
+        let mut chunks = Vec::new();
+        chunks.try_reserve_exact(n - 1).map_err(io::Error::other)?;
+        for i in 0..n - 1 {
             let (a, b) = ent(i);
             let (a2, b2) = ent(i + 1);
             let c = Chunk::from_words(i, a, b, a2, b2)?;
-            if c.vstart + c.vlen > vsize
-                || c.file_off < tbl_end as u64
-                || c.file_off + c.file_len > data.len() as u64
+            if c.vstart.checked_add(c.vlen).is_none_or(|end| end > vsize)
+                || c.file_off < tbl_end
+                || c.file_off
+                    .checked_add(c.file_len)
+                    .is_none_or(|end| end > file_len)
             {
                 return Err(bad(format!("chunk {i}: extent outside store")));
             }
             chunks.push(c);
         }
-        Ok(Store {
-            data,
-            vsize,
-            chunks,
-            etpf_off,
-        })
+        drop(header);
+        drop(table);
+        store.vsize = vsize;
+        store.etpf_off = etpf_off;
+        store.chunks = chunks;
+        Ok(store)
     }
 
     /// Stored bytes of a chunk (with the trailing pad when `with_pad`).
-    pub fn chunk_bytes(&self, i: usize, with_pad: bool) -> io::Result<&[u8]> {
+    pub fn chunk_bytes(&self, i: usize, with_pad: bool) -> io::Result<Cow<'_, [u8]>> {
         let c = self
             .chunks
             .get(i)
@@ -159,21 +214,22 @@ impl Store {
         if c.pad > c.file_len {
             return Err(bad(format!("chunk {i}: padding exceeds file range")));
         }
-        let a = usize::try_from(c.file_off).map_err(|_| bad("chunk offset overflow"))?;
-        let end = c
-            .file_off
-            .checked_add(c.file_len)
-            .and_then(|n| usize::try_from(n).ok())
-            .ok_or_else(|| bad("chunk end overflow"))?;
-        let raw = self
-            .data
-            .get(a..end)
-            .ok_or_else(|| bad(format!("chunk {i} past end of file")))?;
+        let len = usize::try_from(c.file_len).map_err(|_| bad("chunk length overflow"))?;
+        let raw = self.read_range(c.file_off, len)?;
         let payload = raw.len() - c.pad as usize;
         if raw[payload..].iter().any(|&b| b != 0) {
             return Err(bad(format!("chunk {i}: nonzero container padding")));
         }
-        Ok(if with_pad { raw } else { &raw[..payload] })
+        if with_pad {
+            return Ok(raw);
+        }
+        Ok(match raw {
+            Cow::Borrowed(raw) => Cow::Borrowed(&raw[..payload]),
+            Cow::Owned(mut raw) => {
+                raw.truncate(payload);
+                Cow::Owned(raw)
+            }
+        })
     }
 
     /// Exact unpacked bytes of a plain chunk, including zlib stream/checksum validation.
@@ -255,25 +311,22 @@ impl Store {
     }
 
     pub fn textures(&self) -> io::Result<Vec<Texture>> {
-        let at = usize::try_from(self.etpf_off).map_err(|_| bad("ETPF offset overflow"))?;
-        let d = &self.data;
-        let hdr_end = at.checked_add(16).ok_or_else(|| bad("no ETPF index"))?;
-        if hdr_end > d.len() || &d[at..at + 4] != b"ETPF" {
+        let header = self.read_range(self.etpf_off, 16)?;
+        if &header[..4] != b"ETPF" {
             return Err(bad("no ETPF index"));
         }
-        let t = u32le(d, at + 8) as usize;
-        let desc = hdr_end;
-        let hashes = t
-            .checked_mul(16)
-            .and_then(|bytes| desc.checked_add(bytes))
+        let t = u32le(&header, 8) as usize;
+        let len = t
+            .checked_mul(24)
             .ok_or_else(|| bad("ETPF index size overflow"))?;
-        let end = t
-            .checked_mul(8)
-            .and_then(|bytes| hashes.checked_add(bytes))
-            .ok_or_else(|| bad("ETPF index size overflow"))?;
-        if end > d.len() {
-            return Err(bad("ETPF index past end of file"));
-        }
+        let at = self
+            .etpf_off
+            .checked_add(16)
+            .ok_or_else(|| bad("ETPF offset overflow"))?;
+        let bytes = self.read_range(at, len)?;
+        let d = bytes.as_ref();
+        let desc = 0;
+        let hashes = t * 16;
         Ok((0..t)
             .map(|i| {
                 let o = desc + 16 * i;
@@ -386,13 +439,30 @@ pub fn mip_chain_bc1(tile_mode: u32, w: u32, h: u32, mips: u32) -> Option<(Vec<P
     mip_chain(Mode::Bc1, tile_mode, w, h, mips)
 }
 
-pub(crate) fn mip_chain(
+/// Compute validated 2D BC mip placements, including shared tail allocations.
+pub fn mip_chain(
     mode: Mode,
     tile_mode: u32,
     w: u32,
     h: u32,
     mips: u32,
 ) -> Option<(Vec<Place>, u64)> {
+    mip_chain_with_non_tail(mode, tile_mode, w, h, mips, 0)
+}
+
+/// Compute placements while excluding descriptor-declared non-tail levels from the tail.
+/// Geometry may require the tail to start later, but never before `non_tail`.
+pub fn mip_chain_with_non_tail(
+    mode: Mode,
+    tile_mode: u32,
+    w: u32,
+    h: u32,
+    mips: u32,
+    non_tail: u32,
+) -> Option<(Vec<Place>, u64)> {
+    if non_tail > mips {
+        return None;
+    }
     let elem = mode.block_bytes() as u64;
     let pat = block_pattern(mode, tile_mode);
     let is64k = tile_mode == 0;
@@ -408,7 +478,7 @@ pub(crate) fn mip_chain(
     let mut tail = mips;
     // A small allocation can live entirely in the mip tail even when it
     // exposes only one mip. Skipping the tail then reads unrelated tile bytes.
-    for i in 0..mips {
+    for i in non_tail..mips {
         if el(i).0 <= bw / 2 && el(i).1 <= bh && mips - i <= max_in_tail {
             tail = i;
             break;
@@ -549,20 +619,43 @@ pub fn dds_bc1(blocks: &[u8], w: u32, h: u32) -> Vec<u8> {
 
 /// Write mip 0 as DDS, preserving DXGI semantics (legacy DXT1 only for BC1_UNORM).
 pub fn dds(blocks: &[u8], w: u32, h: u32, dxgi: u32) -> io::Result<Vec<u8>> {
+    dds_mips(&[blocks], w, h, dxgi)
+}
+
+/// Write a complete or explicitly supplied prefix of a 2D mip chain, largest first.
+/// Each level must have the exact BC block size for `max(1, dimension >> mip)`.
+pub fn dds_mips(levels: &[&[u8]], w: u32, h: u32, dxgi: u32) -> io::Result<Vec<u8>> {
     let mode = texture_mode(dxgi).ok_or_else(|| bad(format!("unsupported DDS format {dxgi}")))?;
-    let expected = (w as usize)
-        .div_ceil(4)
-        .checked_mul((h as usize).div_ceil(4))
-        .and_then(|n| n.checked_mul(mode.block_bytes()));
-    if w == 0 || h == 0 || expected != Some(blocks.len()) || blocks.len() > u32::MAX as usize {
-        return Err(bad("DDS dimensions and block payload do not match"));
+    let max_mips = u32::BITS - w.max(h).leading_zeros();
+    if w == 0 || h == 0 || levels.is_empty() || levels.len() > max_mips as usize {
+        return Err(bad("invalid DDS dimensions or mip count"));
     }
-    Ok(dds_header(
-        blocks,
-        w,
-        h,
-        (mode != Mode::Bc1 || dxgi != 71).then_some(dxgi),
-    ))
+    let mut total = 0usize;
+    for (mip, blocks) in levels.iter().enumerate() {
+        let expected = (((w >> mip).max(1) as usize).div_ceil(4))
+            .checked_mul(((h >> mip).max(1) as usize).div_ceil(4))
+            .and_then(|n| n.checked_mul(mode.block_bytes()));
+        if expected != Some(blocks.len()) || blocks.len() > u32::MAX as usize {
+            return Err(bad(format!(
+                "DDS mip {mip}: dimensions and block payload do not match"
+            )));
+        }
+        total = total
+            .checked_add(blocks.len())
+            .ok_or_else(|| bad("DDS size overflow"))?;
+    }
+    let mut out = dds_header(&[], w, h, (mode != Mode::Bc1 || dxgi != 71).then_some(dxgi));
+    let flags = 0x1u32 | 0x2 | 0x4 | 0x1000 | 0x80000 | if levels.len() > 1 { 0x20000 } else { 0 };
+    out[8..12].copy_from_slice(&flags.to_le_bytes());
+    out[20..24].copy_from_slice(&(levels[0].len() as u32).to_le_bytes());
+    out[28..32].copy_from_slice(&(levels.len() as u32).to_le_bytes());
+    let caps = 0x1000u32 | if levels.len() > 1 { 0x8 | 0x400000 } else { 0 };
+    out[108..112].copy_from_slice(&caps.to_le_bytes());
+    out.try_reserve_exact(total).map_err(io::Error::other)?;
+    for blocks in levels {
+        out.extend_from_slice(blocks);
+    }
+    Ok(out)
 }
 
 pub(crate) fn texture_mode(dxgi: u32) -> Option<Mode> {
