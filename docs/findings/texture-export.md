@@ -36,6 +36,11 @@ The descriptor's `non_tail` count excludes those initial levels from the tail.
 Geometry may delay the tail further; zero still permits a single mip to live
 in the tail. `ttpf::mip_chain_with_non_tail` accepts this bound explicitly;
 `mip_chain` retains its geometry-only behavior for callers without a descriptor.
+Compatibility: `mip_chain_bc1` now follows that geometry-only path too. A small
+single mip may use a nonzero tail origin, so callers can read different blocks
+than with the former always-origin single-mip placement. Callers with a non-tail
+descriptor must use `mip_chain_with_non_tail`; pass `non_tail = 1` to keep a
+single level at the ordinary origin.
 See [PR review verification](pr15-review.md) for the regression evidence.
 
 ## Library API and memory
@@ -52,7 +57,11 @@ struct literals or direct access to the old `data` field. `chunk_bytes` returns
 `raw.as_ref()` to consumers expecting a byte slice.
 
 `TextureDecoder` can decode a selected mip or a complete chain and reuse chunks
-across textures. It uses a 64 MiB LRU cache by default. `set_cache_capacity(0)`
+across textures. `prepare(tex)` returns a decoder-bound `PreparedTexture` view
+for repeated selections after one layout/extent validation. Complete chain and
+array helpers, and CLI exports, use this path automatically. Standalone selection
+still validates the complete allocation, including later slices. Switching BC6H
+table references invalidates only cached BC6H chunks; unrelated cached data remains. It uses a 64 MiB LRU cache by default. `set_cache_capacity(0)`
 disables retention; oversized chunks are decoded without caching. The limit
 covers retained unpacked chunks, not the current decode, returned mip allocations,
 DDS serialization or detiling scratch buffers. Tail mips may share one allocation
@@ -117,9 +126,9 @@ tiled allocations in memory, in addition to the bounded chunk cache.
 
 Reproduced on 2026-11-30:
 
-- Rust default and release suites: 95 passing tests each; decoder-only: 60;
-  `ttpf` without CLI: 86. Clippy with warnings denied and formatting checks pass.
-- Python reference audit: seven tests; texture replay validation: three tests;
+- Rust default and release suites: 98 passing tests each; decoder-only: 60;
+  `ttpf` without CLI: 89. Clippy with warnings denied and formatting checks pass.
+- Python reference audit: eight tests; texture replay validation: three tests;
   BC6H replay validation: one test; reference selftest: two frozen synthetic vectors.
 - All 256 BC1 quadrant ranks in each of four lanes (1,024 authored blocks) match
   SDK-profile reconstruction. A second 1,300-block authored probe checks preset

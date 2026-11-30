@@ -24,8 +24,8 @@ Source is offered under `MIT OR Apache-2.0`. The repository contains no game dat
 
 ### Current checks
 
-Bundled defaults matched the reference hashes for **444 game chunks**: 392 frozen
-chunk identities plus 52 additional BC1 samples across 52 pools. Full-chain DDS
+With bundled tables, Rust matched all **392 frozen chunk reference hashes** and
+fresh SDK-profile output for **52 additional BC1 samples** across 52 pools. Full-chain DDS
 exports matched gta6x for **22 BCPack-backed textures / 188 mips**, covering all six
 formats. Another **24 arrays/cubemaps / 3,314 subresources** match gta6x,
 including slice and face selection. Cube arrays have synthetic coverage only.

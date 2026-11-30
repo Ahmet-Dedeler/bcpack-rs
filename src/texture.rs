@@ -68,7 +68,24 @@ impl<'a> TextureDecoder<'a> {
         }
     }
 
+    /// Select BC6H histories, evicting cached BC6H chunks when the selection changes.
     pub fn with_bc6h_tables(mut self, tables: Option<&'a bc6h::Tables>) -> Self {
+        let changed = match (self.bc6h, tables) {
+            (None, None) => false,
+            (Some(a), Some(b)) => !std::ptr::eq(a, b),
+            _ => true,
+        };
+        if changed {
+            self.cache.retain(|&ci, data| {
+                if self.store.chunks[ci].codec == crate::format::Mode::Bc6h.codec() {
+                    self.cached_bytes -= data.len();
+                    false
+                } else {
+                    true
+                }
+            });
+            self.lru.retain(|ci| self.cache.contains_key(ci));
+        }
         self.bc6h = tables;
         self
     }
@@ -140,14 +157,9 @@ impl<'a> TextureDecoder<'a> {
         Ok(data)
     }
 
-    /// Decode one mip of one stored 2D surface. Cube surfaces use DDS face order:
-    /// +X, -X, +Y, -Y, +Z, -Z, repeated for each cube in an array.
-    pub fn subresource(
-        &mut self,
-        tex: &ttpf::Texture,
-        mip: u32,
-        slice: u32,
-    ) -> io::Result<MipLevel> {
+    /// Prepare and validate a texture once for multiple mip/surface requests.
+    /// The returned view borrows this decoder, retaining its cache and table selection.
+    pub fn prepare(&mut self, tex: &ttpf::Texture) -> io::Result<PreparedTexture<'_, 'a>> {
         let mode = ttpf::texture_mode(tex.dxgi)
             .ok_or_else(|| bad(format!("unsupported DXGI format {}", tex.dxgi)))?;
         let cube = tex.is_cube();
@@ -162,8 +174,8 @@ impl<'a> TextureDecoder<'a> {
             ));
         }
         let max_mips = u32::BITS - tex.width.max(tex.height).leading_zeros();
-        if tex.mips == 0 || tex.mips > max_mips || mip >= tex.mips || slice >= tex.array_size {
-            return Err(bad("invalid mip count, mip index or slice index"));
+        if tex.mips == 0 || tex.mips > max_mips {
+            return Err(bad("invalid mip count"));
         }
         // Cubes retain complete slice-major faces in the final snapshot. Earlier
         // chunk starts are partial snapshots, not additional faces or mip data.
@@ -205,18 +217,45 @@ impl<'a> TextureDecoder<'a> {
             .ok_or_else(|| bad("texture extent overflow"))?;
         // A selected face/mip must not hide an incomplete declared allocation.
         self.store.locate(tex.vstart, total)?;
-        let p = &levels[mip as usize];
-        let offset = if cube {
-            base.checked_add(stride * slice as u64)
+        Ok(PreparedTexture {
+            decoder: self,
+            plan: TexturePlan {
+                mode,
+                tile_mode,
+                levels,
+                stride,
+                base: cube.then_some(base),
+                vstart: tex.vstart,
+                slices: tex.array_size,
+            },
+        })
+    }
+
+    fn decode_subresource(
+        &mut self,
+        plan: &TexturePlan,
+        mip: u32,
+        slice: u32,
+    ) -> io::Result<MipLevel> {
+        let p = plan
+            .levels
+            .get(mip as usize)
+            .ok_or_else(|| bad("mip index out of range"))?;
+        if slice >= plan.slices {
+            return Err(bad("slice index out of range"));
+        }
+        let mode = plan.mode;
+        let offset = if let Some(base) = plan.base {
+            base.checked_add(plan.stride * slice as u64)
                 .and_then(|n| n.checked_add(p.off))
         } else {
             // Ordinary arrays are level-major, with one tail tile per slice.
             p.off
-                .checked_mul(tex.array_size as u64)
+                .checked_mul(plan.slices as u64)
                 .and_then(|n| n.checked_add(p.len * slice as u64))
         }
         .ok_or_else(|| bad("subresource offset overflow"))?;
-        let a = tex
+        let a = plan
             .vstart
             .checked_add(offset)
             .ok_or_else(|| bad("virtual start overflow"))?;
@@ -237,7 +276,7 @@ impl<'a> TextureDecoder<'a> {
                 .ok_or_else(|| bad("decoded range exceeds chunk"))?;
             gfx10.extend_from_slice(range);
         }
-        let (blocks, bw, bh) = ttpf::detile_checked(mode, &gfx10, p, tile_mode)?;
+        let (blocks, bw, bh) = ttpf::detile_checked(mode, &gfx10, p, plan.tile_mode)?;
         Ok(MipLevel {
             blocks,
             bw,
@@ -250,25 +289,28 @@ impl<'a> TextureDecoder<'a> {
         })
     }
 
+    /// Decode one mip/surface, validating the full declared allocation first.
+    /// Cube surfaces follow +X,-X,+Y,-Y,+Z,-Z order, repeated for each cube.
+    pub fn subresource(
+        &mut self,
+        tex: &ttpf::Texture,
+        mip: u32,
+        slice: u32,
+    ) -> io::Result<MipLevel> {
+        if mip >= tex.mips || slice >= tex.array_size {
+            return Err(bad("mip or slice index out of range"));
+        }
+        self.prepare(tex)?.subresource(mip, slice)
+    }
+
     /// Decode a full mip chain of one explicitly selected surface.
     pub fn slice_mips(&mut self, tex: &ttpf::Texture, slice: u32) -> io::Result<Vec<MipLevel>> {
-        if tex.mips == 0 || tex.mips > 32 {
-            return Err(bad("invalid mip count"));
-        }
-        (0..tex.mips)
-            .map(|mip| self.subresource(tex, mip, slice))
-            .collect()
+        self.prepare(tex)?.slice_mips(slice)
     }
 
     /// Decode all surfaces, each containing its complete largest-first mip chain.
     pub fn subresources(&mut self, tex: &ttpf::Texture) -> io::Result<Vec<Vec<MipLevel>>> {
-        // Validate before collecting an untrusted surface count.
-        let first = self.slice_mips(tex, 0)?;
-        let mut surfaces = vec![first];
-        for slice in 1..tex.array_size {
-            surfaces.push(self.slice_mips(tex, slice)?);
-        }
-        Ok(surfaces)
+        self.prepare(tex)?.subresources()
     }
 
     /// Single-surface convenience API; arrays/cubes require explicit selection.
@@ -281,10 +323,48 @@ impl<'a> TextureDecoder<'a> {
 
     /// Decode all declared levels, largest first, reusing shared chunks and mip tails.
     pub fn mips(&mut self, tex: &ttpf::Texture) -> io::Result<Vec<MipLevel>> {
-        if tex.mips == 0 || tex.mips > 32 {
-            return Err(bad("invalid mip count"));
+        if tex.array_size != 1 || tex.is_cube() {
+            return Err(bad("array/cube requires subresource selection"));
         }
-        (0..tex.mips).map(|mip| self.mip(tex, mip)).collect()
+        self.slice_mips(tex, 0)
+    }
+}
+
+struct TexturePlan {
+    mode: crate::format::Mode,
+    tile_mode: u32,
+    levels: Vec<ttpf::Place>,
+    stride: u64,
+    base: Option<u64>,
+    vstart: u64,
+    slices: u32,
+}
+
+/// Validated layout bound to one decoder. Use this view for repeated selections
+/// without rebuilding the layout or walking the full texture extent each time.
+pub struct PreparedTexture<'decoder, 'store> {
+    decoder: &'decoder mut TextureDecoder<'store>,
+    plan: TexturePlan,
+}
+
+impl PreparedTexture<'_, '_> {
+    pub fn subresource(&mut self, mip: u32, slice: u32) -> io::Result<MipLevel> {
+        self.decoder.decode_subresource(&self.plan, mip, slice)
+    }
+
+    pub fn slice_mips(&mut self, slice: u32) -> io::Result<Vec<MipLevel>> {
+        if slice >= self.plan.slices {
+            return Err(bad("slice index out of range"));
+        }
+        (0..self.plan.levels.len() as u32)
+            .map(|mip| self.subresource(mip, slice))
+            .collect()
+    }
+
+    pub fn subresources(&mut self) -> io::Result<Vec<Vec<MipLevel>>> {
+        (0..self.plan.slices)
+            .map(|slice| self.slice_mips(slice))
+            .collect()
     }
 }
 

@@ -33,10 +33,12 @@ class ReplayTests(unittest.TestCase):
         row={"width":4,"height":4,"dxgi":71,"mips":[hashlib.sha256(b).hexdigest()for b in levels]}
         raw=bytearray(128)
         raw[:4]=b"DDS "
-        for at,v in ((4,124),(12,4),(16,4),(28,3),(76,32)):
+        for at,v in ((4,124),(12,4),(16,4),(28,3),(76,32),(80,4)):
             struct.pack_into("<I",raw,at,v)
         raw[84:88]=b"DXT1";raw.extend(b"".join(levels))
         check.check_dds(raw,row)
+        missing_flag=raw.copy();struct.pack_into("<I",missing_flag,80,0)
+        with self.assertRaises(ValueError):check.check_dds(missing_flag,row)
         for bad in (raw[:-1],raw+b"x",raw[:128]+b"".join(reversed(levels))):
             with self.assertRaises(ValueError):check.check_dds(bad,row)
         with self.assertRaises(ValueError):check.check_dds(raw,{**row,"dxgi":72})
@@ -50,14 +52,14 @@ class ReplayTests(unittest.TestCase):
                 manifest={"format":"bcpack-texture-cases-v1","cases":[row]}
                 check.cases_from_manifest(manifest,Path(tmp).resolve())
                 raw=bytearray(148);raw[:4]=b"DDS ";raw[84:88]=b"DX10"
-                for at,value in ((4,124),(12,4),(16,4),(28,3),(76,32),(108,0x401008),(112,0xfe00 if cube else 0),
+                for at,value in ((4,124),(12,4),(16,4),(28,3),(76,32),(80,4),(108,0x401008),(112,0xfe00 if cube else 0),
                                  (128,71),(132,3),(136,4 if cube else 0),(140,count//6 if cube else count)):
                     struct.pack_into("<I",raw,at,value)
                 payload=b"".join(b for s in levels for b in s);check.check_dds(raw+payload,row)
                 wrong=b"".join(levels[s][m]for m in range(3)for s in range(count))
                 with self.assertRaises(ValueError):check.check_dds(raw+wrong,row)
-                for at in (136,140):
-                    bad=raw.copy();struct.pack_into("<I",bad,at,99)
+                for at in (80,136,140):
+                    bad=raw.copy();struct.pack_into("<I",bad,at,0 if at==80 else 99)
                     with self.assertRaises(ValueError):check.check_dds(bad+payload,row)
                 for changes in ({"slices":[]},{"cube":1},{"mips":["0"*64]},
                                 {"slices":[row["slices"][0],[]]}):

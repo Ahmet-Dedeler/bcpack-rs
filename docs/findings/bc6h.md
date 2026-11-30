@@ -28,9 +28,9 @@ PNG is intentionally an 8-bit preview. Reserved *ordinary BC6H block modes*
 produce opaque black as the public BC6H format requires. Undefined *BCPack
 control codes* are rejected during reconstruction.
 
-Texture export now supports full mip-chain DDS and selected-mip DDS/PNG for
-single-slice 2D textures; see [texture export](texture-export.md). Arrays,
-cubemaps and volumes remain unsupported. The BC6H implementation's export
+Texture export supports full mip-chain DDS for 2D textures, arrays and cubemaps,
+with selected mip, slice and face DDS/PNG output; see
+[texture export](texture-export.md). Volumes remain unsupported. The BC6H implementation's export
 checks exposed and fixed a single-mip layout bug: small
 allocations can live entirely in the mip tail even if only one mip is exposed.
 Boundary tests cover the tail-fit threshold for 8- and 16-byte BC formats.

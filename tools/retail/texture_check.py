@@ -71,7 +71,7 @@ def chains_from_row(row):
 
 def check_dds(raw, row):
     def u(at): return struct.unpack_from("<I",raw,at)[0]
-    if len(raw)<128 or raw[:4]!=b"DDS " or u(4)!=124 or u(76)!=32:
+    if len(raw)<128 or raw[:4]!=b"DDS " or u(4)!=124 or u(76)!=32 or not u(80)&4:
         raise ValueError("invalid DDS header")
     chains,cube = chains_from_row(row)
     if (u(16),u(12),u(28))!=(row["width"],row["height"],len(chains[0])):

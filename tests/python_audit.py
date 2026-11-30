@@ -38,6 +38,25 @@ class ReferenceAudit(unittest.TestCase):
         s[0][0]=0;s[8][0]=7;table[7]=None
         with self.assertRaises(bc.BCPackError):bc.decode_bc1(encode(s),2,window=w,table=table)
 
+    def test_explicit_loaded_window_preserves_unavailable_slots(self):
+        rows=[[0]*2 for _ in range(12)];table=[(0,)*4]*256
+        slots=[{"value":[0]*6}for _ in range(256)];slots[1]=None
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"window.json";path.write_text(json.dumps({"slots":slots}))
+            window,known=bc.load_window(path)
+            self.assertFalse(known[1])
+            # An unused unavailable slot must not prevent a literal decode.
+            self.assertEqual(len(bc.decode_bc1(encode(rows),2,window=window,table=table)),16)
+            rows[0][0]=1  # Endpoint distance 255, addressing preset slot 1.
+            rows[0][1]=2  # Propagate the unknown endpoint through a prior block.
+            with self.assertRaises(bc.BCPackError):
+                bc.decode_bc1(encode(rows),2,window=window,table=table)
+            with patch.object(bc,'load_window',return_value=(window,known)):
+                with self.assertRaises(bc.BCPackError):bc.decode_bc1(encode(rows),2,table=table)
+            slots[1]={"value":[0]*6};path.write_text(json.dumps({"slots":slots}))
+            window,_=bc.load_window(path)
+            self.assertEqual(len(bc.decode_bc1(encode(rows),2,window=window,table=table)),16)
+
     def test_invalid_flushed_fragment_is_not_erased(self):
         raw=bytes([16,3,0,0,0,0])+fragment([0],8)
         with self.assertRaises(bc.BCPackError):bc.decode_lanes(raw,[7],[1])

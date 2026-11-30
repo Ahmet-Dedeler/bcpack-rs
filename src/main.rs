@@ -324,14 +324,15 @@ fn cmd_export(o: &Opts) {
     if tex.array_size == 0 || tex.array_size > 2048 {
         die("invalid surface count");
     }
+    let mut prepared = decoder.prepare(tex).unwrap_or_else(|e| die(e));
     let mut surfaces = Vec::new();
     for slice in start..end {
         let levels = if png || o.mip.is_some() {
-            vec![decoder
-                .subresource(tex, o.mip.unwrap_or(0), slice)
+            vec![prepared
+                .subresource(o.mip.unwrap_or(0), slice)
                 .unwrap_or_else(|e| die(e))]
         } else {
-            decoder.slice_mips(tex, slice).unwrap_or_else(|e| die(e))
+            prepared.slice_mips(slice).unwrap_or_else(|e| die(e))
         };
         surfaces.push(levels);
     }

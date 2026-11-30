@@ -443,6 +443,8 @@ pub struct Place {
 }
 
 /// Gfx10 mip chain of an 8-byte-block (BC1) texture: levels largest first.
+/// Geometry-only BC1 layout, including tail origins for small single mips.
+/// Use [`mip_chain_with_non_tail`] when the descriptor declares non-tail levels.
 pub fn mip_chain_bc1(tile_mode: u32, w: u32, h: u32, mips: u32) -> Option<(Vec<Place>, u64)> {
     mip_chain(Mode::Bc1, tile_mode, w, h, mips)
 }

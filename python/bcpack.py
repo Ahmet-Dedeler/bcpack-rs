@@ -324,13 +324,13 @@ def decode_symbols(chunk, blocks):
 # BC1 semantics
 # ---------------------------------------------------------------------------
 def load_window(path=os.path.join(DATA, "bc1_window.json")):
-    """Validated endpoint window and known-entry mask."""
+    """Validated endpoint window (None for unavailable slots) and known-entry mask."""
     with open(path, encoding="utf-8") as handle:
         document = json.load(handle)
     slots = document.get('slots') if isinstance(document, dict) else None
     if not isinstance(slots, list) or len(slots) != 256:
         raise BCPackError('window needs 256 slots')
-    result = [(0,)*6]*256
+    result = [None]*256
     known = [False]*256
     for i,entry in enumerate(slots):
         if entry is None:continue
@@ -414,7 +414,8 @@ def _endpoints(syms, window, fitted=None):
         else:
             slot = (i - d) & 255
             P = window[slot]
-            t = fitted is not None and not fitted[slot]
+            t = P is None or (fitted is not None and not fitted[slot])
+            if P is None: P = zero  # Diagnostic placeholder; strict decode rejects taint.
         E[i] = tuple((P[k] + unzigzag(res[k][i])) % mods[k] for k in range(6))
         tainted[i] = t
     return E, tainted

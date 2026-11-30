@@ -15,27 +15,45 @@ use std::{
     fs::{self, OpenOptions},
     io::{Seek, SeekFrom, Write},
     path::PathBuf,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
 };
 
-struct Temp(PathBuf);
+struct TempDir(PathBuf);
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+struct Temp(PathBuf, Arc<TempDir>);
 impl Temp {
     fn new(data: &[u8]) -> Self {
         static ID: AtomicUsize = AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "bcpack-chain-{}-{}.ttpf",
-            std::process::id(),
-            ID.fetch_add(1, Ordering::Relaxed)
-        ));
+        let root = loop {
+            let candidate = std::env::temp_dir().join(format!(
+                "bcpack-chain-{}-{}",
+                std::process::id(),
+                ID.fetch_add(1, Ordering::Relaxed),
+            ));
+            match fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("temporary directory: {e}"),
+            }
+        };
+        let owner = Arc::new(TempDir(root));
+        let path = owner.0.join("input.ttpf");
         fs::write(&path, data).unwrap();
-        Self(path)
+        Self(path, owner)
+    }
+
+    fn derived(&self, extension: &str) -> Self {
+        Self(self.0.with_extension(extension), Arc::clone(&self.1))
     }
 }
-impl Drop for Temp {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
+
 fn put(d: &mut [u8], at: usize, v: u32) {
     d[at..at + 4].copy_from_slice(&v.to_le_bytes());
 }
@@ -615,7 +633,7 @@ fn cli_surface_face_and_cube_selection_and_output_preservation() {
     for (tm, count) in [(0, 3), (10, 12)] {
         let (image, want) = surface_image(71, tm, count);
         let temp = Temp::new(&image);
-        let out = Temp(temp.0.with_extension("dds"));
+        let out = temp.derived("dds");
         let run = |options: &[&str]| {
             Command::new(env!("CARGO_BIN_EXE_bcpack"))
                 .arg("ttpf-export")
@@ -641,7 +659,7 @@ fn cli_surface_face_and_cube_selection_and_output_preservation() {
                 .flat_map(|s| s[2].iter().copied())
                 .collect::<Vec<_>>()
         );
-        let preview = Temp(temp.0.with_extension("png"));
+        let preview = temp.derived("png");
         for (options, surface, mip) in if tm == 10 {
             vec![
                 (vec![], 0, 0),
@@ -774,4 +792,136 @@ fn bcpack_array_and_cube_tails_share_one_decoded_chunk_for_every_format() {
             assert_eq!(decoder.cache_hits, 29);
         }
     }
+}
+
+#[test]
+fn changing_bc6h_tables_invalidates_only_bc6h_cached_chunks() {
+    use bcpack::{
+        bc6h,
+        encode::{self, Fragment},
+        format,
+    };
+    let mut rows = vec![vec![0; 512]; 16];
+    rows[15][0] = 10;
+    let (d, x) = format::reference_codes(1, 0);
+    for (l, value) in [(0, d), (1, x)] {
+        let (e, o) = format::deinterleave(value);
+        rows[l][0] = e;
+        rows[l][1] = o;
+    }
+    let lanes: Vec<_> = rows
+        .into_iter()
+        .map(|symbols| {
+            vec![Fragment {
+                symbols,
+                q: 0,
+                z: 0,
+            }]
+        })
+        .collect();
+    let chunk = encode::encode_lanes(Mode::Bc6h.alphabet_bits(), &lanes).unwrap();
+    let mut doc: serde_json::Value = serde_json::from_str(bc6h::DEFAULT_BC6H_JSON).unwrap();
+    doc["endpoints"][1] = serde_json::json!(([[0x8000; 4]; 3]));
+    let a = bc6h::Tables::from_json(&doc.to_string()).unwrap();
+    let b = bc6h::Tables::empty();
+    let (bc1chunk, _) = encode::synthetic(Mode::Bc1, 17, 512, 128);
+    let raw = image(
+        &[
+            (Mode::Bc6h.codec(), 4096, chunk),
+            (0, 4096, vec![0; 4096]),
+            (Mode::Bc1.codec(), 4096, bc1chunk),
+        ],
+        16,
+        16,
+        1,
+        95,
+    );
+    let store = Store::from_bytes(raw).unwrap();
+    let tex = store.textures().unwrap().remove(0);
+    let mut plain = tex.clone();
+    plain.vstart = 4096;
+    let mut other = tex.clone();
+    other.vstart = 8192;
+    other.dxgi = 71;
+    let window = bc1::Window::default_table();
+    let quads = bc1::QuadTable::default_table();
+    let mut decoder = TextureDecoder::new(&store, &window, &quads).with_bc6h_tables(Some(&a));
+    let first = decoder.mip(&tex, 0).unwrap().blocks;
+    decoder.mip(&plain, 0).unwrap();
+    decoder.mip(&other, 0).unwrap();
+    assert_eq!(decoder.cached_bytes(), 12288);
+    decoder = decoder.with_bc6h_tables(Some(&a));
+    assert_eq!(decoder.cached_bytes(), 12288);
+    // A fresh decoder refuses B. Reusing a decoder must make the same decision.
+    assert!(TextureDecoder::new(&store, &window, &quads)
+        .with_bc6h_tables(Some(&b))
+        .mip(&tex, 0)
+        .is_err());
+    decoder = decoder.with_bc6h_tables(Some(&b));
+    assert!(decoder.mip(&tex, 0).is_err());
+    assert_eq!(decoder.cached_bytes(), 8192);
+    let hits = decoder.cache_hits;
+    decoder.mip(&plain, 0).unwrap();
+    decoder.mip(&other, 0).unwrap();
+    assert_eq!(decoder.cache_hits, hits + 2);
+    assert_eq!(decoder.bcpack_chunks, 2);
+    // Exercise the LRU after selective eviction, then decode with A again.
+    decoder.set_cache_capacity(4096);
+    assert_eq!(decoder.cached_bytes(), 4096);
+    decoder = decoder.with_bc6h_tables(Some(&a));
+    assert_eq!(decoder.mip(&tex, 0).unwrap().blocks, first);
+    assert_eq!(decoder.cached_bytes(), 4096);
+    assert_eq!(decoder.bcpack_chunks, 3);
+}
+
+#[test]
+fn fixture_directories_are_exclusive_and_cleanup_outputs_after_unwind() {
+    let first = Temp::new(b"first");
+    let other = Temp::new(b"other");
+    assert_ne!(first.0.parent(), other.0.parent());
+    let root = first.0.parent().unwrap().to_path_buf();
+    let derived = first.derived("dds");
+    fs::write(&derived.0, b"output").unwrap();
+    drop(first);
+    assert!(root.exists());
+    assert_eq!(fs::read(&derived.0).unwrap(), b"output");
+    drop(derived);
+    assert!(!root.exists());
+    let mut root = None;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let file = Temp::new(b"input");
+        root = Some(file.0.parent().unwrap().to_path_buf());
+        fs::write(file.0.with_extension("png"), b"derived output").unwrap();
+        panic!("authored failure");
+    }));
+    assert!(result.is_err());
+    assert!(!root.unwrap().exists());
+    assert_eq!(fs::read(other.0.clone()).unwrap(), b"other");
+}
+
+#[test]
+fn prepared_selections_keep_complete_extent_and_match_chain_decoding() {
+    let window = bc1::Window::default_table();
+    let quads = bc1::QuadTable::default_table();
+    let (image, want) = surface_image(71, 1, 3);
+    let store = Store::from_bytes(image).unwrap();
+    let tex = &store.textures().unwrap()[0];
+    let mut decoder = TextureDecoder::new(&store, &window, &quads);
+    let mut view = decoder.prepare(tex).unwrap();
+    assert_eq!(view.subresource(2, 2).unwrap().blocks, want[2][2]);
+    for (got, want) in view.slice_mips(1).unwrap().iter().zip(&want[1]) {
+        assert_eq!(&got.blocks, want);
+    }
+    assert!(view.subresource(tex.mips, 0).is_err());
+    assert!(view.slice_mips(tex.array_size).is_err());
+    let all = view.subresources().unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0][8].blocks, want[0][8]);
+    // Preparing even an early selection must notice missing later allocation bytes.
+    let (image, _) = surface_image(71, 1, 3);
+    let mut short = Store::from_bytes(image).unwrap();
+    short.chunks.pop();
+    assert!(TextureDecoder::new(&short, &window, &quads)
+        .prepare(tex)
+        .is_err());
 }
