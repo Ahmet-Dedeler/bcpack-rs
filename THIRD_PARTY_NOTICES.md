@@ -31,3 +31,22 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE
 ```
+
+## gta6x BC6H reconstruction
+
+The BC6H reconstruction is adapted from gta6x by HolyRoses
+(https://github.com/HolyRoses/gta6-explorer), under MIT.
+Copyright (c) 2026 HolyRoses. The complete notice is in `LICENSE-gta6x`.
+
+## bcdec BC6H layouts and pixel decoding
+
+The public BC6H field layouts and HDR pixel arithmetic are adapted through
+gta6x from bcdec by Sergii "iOrange" Kudlai (https://github.com/iOrange/bcdec),
+Copyright (c) 2022 Sergii Kudlai, MIT or Unlicense. See `LICENSE-bcdec`.
+This attribution covers public BC6H layout/decoding, not BCPack predictor tables.
+
+## BC6H format tables
+
+`data/bc6h.json` contains the BC6H preset histories from `bcpack-tables.bin`
+(SHA-256 `1f1d4760419202bb5672f0c428ce51e456b5d08fbaec8f371d043fd94e01c36b`).
+The histories are packaged as normalized endpoint and index arrays in JSON.

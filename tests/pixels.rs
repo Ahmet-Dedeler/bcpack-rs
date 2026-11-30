@@ -76,7 +76,7 @@ fn pixel_decode_rejects_malformed_input() {
         (Mode::Bc7, &[0; 15][..], 1, 1, 4, 4),
         (Mode::Bc4, &[0; 8][..], 1, 1, 5, 4),
         (Mode::Bc3, &[][..], usize::MAX, 2, 4, 4),
-        (Mode::Bc6h, &[0; 16][..], 1, 1, 4, 4),
+        (Mode::Bc6h, &[0; 15][..], 1, 1, 4, 4),
     ] {
         let err = pixels::blocks_to_rgba(mode, false, input, bw, bh, w, h).unwrap_err();
         assert_eq!(err.kind(), InvalidInput);
@@ -588,6 +588,7 @@ fn png_round_trip_all_formats() {
         (Mode::Bc3, 77),
         (Mode::Bc4, 80),
         (Mode::Bc5, 83),
+        (Mode::Bc6h, 95),
         (Mode::Bc7, 98),
     ] {
         let (store_bytes, blocks) = tile_store(mode, dxgi, 31);
@@ -644,6 +645,9 @@ fn cli_exports_png_and_dds_for_every_format_and_scans_all_formats() {
         (Mode::Bc4, 81, false),
         (Mode::Bc5, 83, false),
         (Mode::Bc5, 84, false),
+        (Mode::Bc6h, 94, true),
+        (Mode::Bc6h, 95, true),
+        (Mode::Bc6h, 96, true),
         (Mode::Bc7, 99, true),
     ] {
         let (store_bytes, _) = tile_store(mode, dxgi, 41);
@@ -663,7 +667,7 @@ fn cli_exports_png_and_dds_for_every_format_and_scans_all_formats() {
         let store = bcpack::ttpf::Store::from_bytes(store_bytes).unwrap();
         let m =
             bcpack::texture_mip0(&store, &store.textures().unwrap()[0], &window, &quads).unwrap();
-        let signed = matches!(dxgi, 81 | 84);
+        let signed = matches!(dxgi, 81 | 84 | 96);
         let rgba = pixels::blocks_to_rgba(mode, signed, &m.blocks, m.bw, m.bh, 16, 8).unwrap();
         let mut buf = vec![0; reader.output_buffer_size().unwrap()];
         let info = reader.next_frame(&mut buf).unwrap();
@@ -690,6 +694,7 @@ fn cli_exports_png_and_dds_for_every_format_and_scans_all_formats() {
         Mode::Bc1,
         Mode::Bc3,
         Mode::Bc5,
+        Mode::Bc6h,
     ]
     .into_iter()
     .enumerate()
@@ -701,7 +706,7 @@ fn cli_exports_png_and_dds_for_every_format_and_scans_all_formats() {
     fs::write(dir.join("multi.ttpf"), build_store(&chunks, &[])).unwrap();
     let out = run(&["scan", "--emit", "emit", "multi.ttpf"]);
     assert!(out.contains("TOTAL bc1: 3/3 converged"), "{out}");
-    for name in ["bc3", "bc4", "bc5", "bc7"] {
+    for name in ["bc3", "bc4", "bc5", "bc6h", "bc7"] {
         assert!(
             out.contains(&format!("  {name}: 1/1 converged")),
             "{name}: {out}"
@@ -727,15 +732,15 @@ fn cli_exports_png_and_dds_for_every_format_and_scans_all_formats() {
     assert!(dir.join("sample/multi_0.bc1").is_file());
     assert!(!dir.join("sample/multi_2.bc1").exists());
     assert!(dir.join("sample/multi_4.bc1").is_file());
-    for name in ["bc3", "bc4", "bc5", "bc7"] {
+    for name in ["bc3", "bc4", "bc5", "bc6h", "bc7"] {
         assert!(
             out.contains(&format!("TOTAL {name}: 1/1 converged")),
             "{name}: {out}"
         );
     }
     let out = run(&["scan", "--max-blocks", "256", "multi.ttpf"]);
-    assert!(out.contains("TOTAL 3/3 converged"), "{out}");
-    for name in ["bc3", "bc5", "bc7"] {
+    assert!(out.contains("TOTAL 4/4 converged"), "{out}");
+    for name in ["bc3", "bc5", "bc6h", "bc7"] {
         assert!(
             out.contains(&format!("TOTAL {name}: 1/1 converged")),
             "{name}: {out}"

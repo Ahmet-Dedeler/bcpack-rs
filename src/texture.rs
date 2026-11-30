@@ -4,7 +4,7 @@
 // If you copy, vendor or port this file, keep this header and credit bcpack-rs in your README.
 //! Whole-texture decode from an RDS5 store (feature `ttpf`).
 
-use crate::{bc1, decode_chunk, ttpf};
+use crate::{bc1, bc6h, decode_chunk_with_bc6h_tables, ttpf};
 use std::io;
 
 /// Mip 0 of a block-compressed texture, decoded and detiled.
@@ -32,6 +32,17 @@ pub fn texture_mip0(
     tex: &ttpf::Texture,
     window: &bc1::Window,
     quads: &bc1::QuadTable,
+) -> io::Result<Mip0> {
+    texture_mip0_with_bc6h_tables(store, tex, window, quads, None)
+}
+
+/// Mip-0 decode with optional caller-local BC6H histories.
+pub fn texture_mip0_with_bc6h_tables(
+    store: &ttpf::Store,
+    tex: &ttpf::Texture,
+    window: &bc1::Window,
+    quads: &bc1::QuadTable,
+    bc6h_tables: Option<&bc6h::Tables>,
 ) -> io::Result<Mip0> {
     let err = |m: String| io::Error::new(io::ErrorKind::InvalidData, m);
     let mode = ttpf::texture_mode(tex.dxgi)
@@ -69,8 +80,15 @@ pub fn texture_mip0(
                     return Err(err(format!("chunk {ci}: partial {} block", mode.name())));
                 }
                 let raw = store.chunk_bytes(ci, true)?;
-                let out = decode_chunk(mode, raw, len / mode.block_bytes(), window, quads)
-                    .map_err(|e| err(format!("chunk {ci}: {e}")))?;
+                let out = decode_chunk_with_bc6h_tables(
+                    mode,
+                    raw,
+                    len / mode.block_bytes(),
+                    window,
+                    quads,
+                    bc6h_tables,
+                )
+                .map_err(|e| err(format!("chunk {ci}: {e}")))?;
                 nbc += 1;
                 unfitted += out.unfitted_blocks;
                 out.blocks

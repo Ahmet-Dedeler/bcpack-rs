@@ -28,38 +28,39 @@ fn benchmark_stream(
     quads: &bc1::QuadTable,
 ) -> Vec<u8> {
     let (stream, mut symbols) = encode::synthetic(mode, 7, blocks, 4096);
-    if mode != Mode::Bc1 {
-        return stream;
-    }
-    let (delta_lanes, index_lanes) = symbols.split_at_mut(1);
-    for (i, (delta, index)) in delta_lanes[0]
-        .iter_mut()
-        .zip(&mut index_lanes[0])
-        .take(255)
-        .enumerate()
-    {
-        let (mut ep, mut ix) = format::references(*delta as u8, *index as u8);
-        if ep > i && !window.fitted[(256 + i - ep) & 255] {
-            ep = 0;
+    if mode == Mode::Bc1 {
+        let (delta_lanes, index_lanes) = symbols.split_at_mut(1);
+        for (i, (delta, index)) in delta_lanes[0]
+            .iter_mut()
+            .zip(&mut index_lanes[0])
+            .take(255)
+            .enumerate()
+        {
+            let (mut ep, mut ix) = format::references(*delta as u8, *index as u8);
+            if ep > i && !window.fitted[(256 + i - ep) & 255] {
+                ep = 0;
+            }
+            if ix > i {
+                ix = 0;
+            }
+            let (d, x) = format::reference_codes(ep, ix);
+            *delta = u16::from(d);
+            *index = u16::from(x);
         }
-        if ix > i {
-            ix = 0;
-        }
-        let (d, x) = format::reference_codes(ep, ix);
-        *delta = u16::from(d);
-        *index = u16::from(x);
-    }
-    let fallback = quads
-        .known
-        .iter()
-        .position(|&known| known)
-        .expect("a known BC1 rank");
-    for lane in &mut symbols[8..12] {
-        for rank in lane {
-            if !quads.known[*rank as usize] {
-                *rank = fallback as u16;
+        let fallback = quads
+            .known
+            .iter()
+            .position(|&known| known)
+            .expect("a known BC1 rank");
+        for lane in &mut symbols[8..12] {
+            for rank in lane {
+                if !quads.known[*rank as usize] {
+                    *rank = fallback as u16;
+                }
             }
         }
+    } else {
+        return stream;
     }
     let lanes: Vec<_> = symbols
         .into_iter()
@@ -81,7 +82,14 @@ fn main() {
         bc1::Window::default_table(),
         bc1::QuadTable::default_table(),
     );
-    for mode in [Mode::Bc1, Mode::Bc3, Mode::Bc4, Mode::Bc5, Mode::Bc7] {
+    for mode in [
+        Mode::Bc1,
+        Mode::Bc3,
+        Mode::Bc4,
+        Mode::Bc5,
+        Mode::Bc6h,
+        Mode::Bc7,
+    ] {
         for blocks in [4_096usize, 16_384, 65_536, 524_288] {
             let stream = benchmark_stream(mode, blocks, &window, &quads);
             let out = (blocks * mode.block_bytes()) as f64 / 1e6;
@@ -122,7 +130,14 @@ mod tests {
     fn benchmark_inputs_satisfy_strict_decoding() {
         let window = bc1::Window::default_table();
         let quads = bc1::QuadTable::default_table();
-        for mode in [Mode::Bc1, Mode::Bc3, Mode::Bc4, Mode::Bc5, Mode::Bc7] {
+        for mode in [
+            Mode::Bc1,
+            Mode::Bc3,
+            Mode::Bc4,
+            Mode::Bc5,
+            Mode::Bc6h,
+            Mode::Bc7,
+        ] {
             for blocks in [1, 512, 4096] {
                 let stream = benchmark_stream(mode, blocks, &window, &quads);
                 let out = decode_chunk(mode, &stream, blocks, &window, &quads).unwrap();

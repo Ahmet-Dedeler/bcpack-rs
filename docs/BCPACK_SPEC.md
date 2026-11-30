@@ -158,3 +158,24 @@ Status: **verified** (Gfx10 order beats row-major in 3,243/3,244 textures on a q
 ## 7. Encoding
 
 The hardware encoder is not public. `src/encode.rs` builds valid streams for tests: each lane is split into flushed fragments, each encoded as a reverse rANS stream from state L, and the per-lane streams are interleaved by running the decoder with per-lane byte queues and recording which lane takes each byte. That works because the feeder only looks at lane states.
+
+## BC6H reconstruction
+
+The native BC6H path and its independently reproduced observations are described
+in [BC6H implementation](findings/bc6h.md). Its 16 lanes emit two elements per
+16-byte block. Lane 15 gives a zero-based mode (0..13) in E and a partition in O;
+only modes 0..9 accept nonzero partitions (0..31). Invalid controls refuse.
+
+Endpoints are predicted in the emitted-field domain at each mode's precision.
+They must not be inverse-transformed into decoded HDR endpoints before packing.
+Indices use signed, aligned four-bit histories, retaining anchor bits omitted
+from the final block. Histories from both one- and two-region blocks remain
+available for later mode transitions. Preset slot zero is the neutral state;
+slot `distance - block` is required for a pre-chunk reference. Missing entries
+are errors. BC6H histories are supplied by the bundled `data/bc6h.json` reference
+tables. Explicit caller tables override the defaults as a whole.
+
+The standard BC6H block layout and signed/unsigned pixel arithmetic follow
+[Microsoft's BC6H format description](https://learn.microsoft.com/en-us/windows/win32/direct3d11/bc6h-format).
+The BCPack prediction behavior is separately checked against caller-local SDK
+observations; the public BC6H document does not specify BCPack.

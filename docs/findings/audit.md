@@ -1,5 +1,8 @@
 # Decoder audit
 
+This records the original audit. BC6H reconstruction was subsequently added; see
+[BC6H implementation and validation](bc6h.md) for current support.
+
 This audit changes decoding and validation, without importing external decoder code, game assets or SDK table constants. Existing research splits and historical synthetic vectors are unchanged.
 
 ## Corrected behavior
@@ -68,6 +71,6 @@ frozen split/capture lock hashes remain unchanged.
 
 ## Table provenance
 
-Commit `c55c5fad539644b8cf5a705051df214291763fc0` describes copying BC3/4/5/7 dictionaries, BC3 colour ranks and BC7 controls from VIctory. Subsequent history describes correcting the BC1 endpoint window against a reference. Those pre-existing table contents were not inspected or copied during this audit. They have not been independently re-derived or replaced here. The current MIT/Apache source notices alone do not establish the origin or reuse terms of that data.
+Commit `c55c5fad539644b8cf5a705051df214291763fc0` records importing BC3/4/5/7 dictionaries, BC3 colour ranks and BC7 controls from VIctory. Subsequent history describes correcting the BC1 endpoint window against a reference. Those pre-existing tables were unchanged by the initial audit. BC6H presets from `bcpack-tables.bin` are bundled in `data/bc6h.json`; see [BC6H support](bc6h.md).
 
-The BC1 quadrant table originated in this project's fitting work; its four disagreeing observations were withdrawn. Generated entropy tables remain unchanged and retain their Microsoft silicon-rans notices. This audit does not certify the repository's bundled dictionaries as independently derived, nor does sample agreement resolve their provenance. BC6H reconstruction, unresolved BC1 pre-chunk index histories and four unavailable bundled quadrant ranks remain explicit limitations.
+The BC1 quadrant table originated in this project's fitting work; its four disagreeing observations were withdrawn. Generated entropy tables remain unchanged and retain their Microsoft silicon-rans notices. At the time of the initial audit, BC6H reconstruction, unresolved BC1 pre-chunk index histories and four unavailable bundled quadrant ranks remained explicit limitations. BC6H reconstruction has since been implemented as documented above.

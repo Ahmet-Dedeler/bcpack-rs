@@ -448,12 +448,12 @@ mod cli {
         assert_eq!(fs::read(t.path("out.bc1")).unwrap(), b"keep");
     }
     #[test]
-    fn bc6h_symbols_are_supported_without_claiming_block_rebuild() {
+    fn bc6h_symbols_and_neutral_block_rebuild_are_supported() {
         let t = Temp::new();
         fs::write(t.path("lane.bin"), stream(Mode::Bc6h, rows(Mode::Bc6h, 1))).unwrap();
         let r = run(&t.0, &["symbols", "--format", "bc6h", "lane.bin", "1"]);
         assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
-        assert!(!run(&t.0, &["decode-bc6h", "lane.bin", "1", "out.bc6h"])
+        assert!(run(&t.0, &["decode-bc6h", "lane.bin", "1", "out.bc6h"])
             .status
             .success());
     }

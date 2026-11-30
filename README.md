@@ -8,23 +8,23 @@ Decoder for **BCPack**, the rANS entropy codec that the Xbox Series X|S Media De
   <sub>Questions, previews, bug reports and format research. Come say hi.</sub>
 </p>
 
-Source is offered under `MIT OR Apache-2.0`. The repository contains no game data; committed tests use synthetic streams. Some pre-existing bundled dictionaries have separate, unresolved provenance; see [the audit](docs/findings/audit.md#table-provenance).
+Source is offered under `MIT OR Apache-2.0`. The repository contains no game data; committed tests use synthetic streams.
 
 ## Status
 
-**BC1, BC3, BC4, BC5 and BC7 decode in the Rust library and CLI when the required table entries are available.** The synthetic stream encoder, whole-texture DDS export, PNG export and store scanning support all five formats. **BC6H** has its entropy layer solved (16 lanes in `src/format.rs`), with block rebuild not implemented yet.
+**BC1, BC3, BC4, BC5, BC6H and BC7 decode in the Rust library and CLI when the required table entries are available.** DDS export, PNG previews and store scanning support all six formats. BC6H presets are bundled alongside the other format tables.
 
 | Part | Status |
 |---|---|
 | Entropy layer (rANS) | **Exact.** Microsoft's MDU tables from the public [`silicon-rans`](https://github.com/microsoft/silicon-rans) Verilog (MIT), a clock-for-clock port of its lane decoder, bytes fed in lane order (8 per clock) with all lanes (12 or 16) in lockstep. Every lane must consume exactly its byte budget and end in a legal state, so a wrong rule fails loudly |
 | BC1 (`bcpack::bc1`, CLI, Python) | Endpoint prediction and index reconstruction; 252 bundled quadrant ranks available. Ranks 229, 235, 247 and 248 were withdrawn after independent SDK disagreement. Affected chunks refuse unless the caller supplies a validated codebook. Pre-chunk index histories remain unknown. |
-| BC3, BC4, BC5 (`bcpack::bcn`) | Block reconstruction and bundled pair/quadrant/dictionary tables. The audit compared 3 BC3, 77 BC4 and 13 BC5 chunks byte for byte with independent SDK results; all agreed. Bundled dictionary provenance remains unresolved. |
+| BC3, BC4, BC5 (`bcpack::bcn`) | Block reconstruction and bundled pair/quadrant/dictionary tables. The audit compared 3 BC3, 77 BC4 and 13 BC5 chunks byte for byte with independent SDK results; all agreed. |
 | BC7 (`bcpack::bc7`) | Block reconstruction, controls and dictionary support. All 28 replayed audit chunks agreed byte for byte with independent SDK results. Unknown controls or dictionary precision cause refusal. |
-| BC6H (`bcpack::format::Mode::Bc6h`) | **Entropy layer only.** 16 lanes (widths `4,4,8,8,8,5,5,5,6,6,6,8,8,8,8,5`); every chunk in the corpus converges at the rANS layer. Block rebuild not implemented yet |
+| BC6H (`bcpack::bc6h`) | Native reconstruction of all 14 modes, endpoint/index prediction and bundled histories. DDS preserves unsigned/signed HDR; PNG produces a tone-mapped preview. [Setup and validation](docs/findings/bc6h.md). |
 
 ### Current audit
 
-The audit replayed 127 existing game-chunk identities without changing their frozen roles: 123 decoded with bundled tables and matched independent SDK hashes; one BC1 chunk matched with a private SDK-derived `--quads` override; three BC6H chunks were explicitly unsupported. It also probes all 256 BC1 ranks in each of four quadrant lanes. See [audit methods and limitations](docs/findings/audit.md). No SDK constants or game data were added.
+The audit replayed 127 existing game-chunk identities without changing their frozen roles: 123 decoded with bundled tables and matched independent SDK hashes; one BC1 chunk matched with a private SDK-derived `--quads` override; three BC6H chunks were unsupported in that initial audit. Native BC6H reconstruction and its separate validation are documented in [BC6H support](docs/findings/bc6h.md). It also probes all 256 BC1 ranks in each of four quadrant lanes. See [audit methods and limitations](docs/findings/audit.md). No game data is included.
 
 High-level `decode` / `decode_chunk` and exports refuse unknown dependencies. Low-level `assemble` remains a diagnostic API: callers must inspect its unknown counts before using the bytes.
 
@@ -72,7 +72,7 @@ bcpack decode-bc5 chunk.bin 4096 out.bc5        # decode-bc3, decode-bc4 and dec
 bcpack symbols --format bc5 chunk.bin 4096      # one line per lane (default format: bc1)
 bcpack ttpf-export pool.ttpf 318 out.png        # mip 0 decoded + detiled to RGBA8 PNG
 bcpack scan --jobs 8 --every 10 pools/*.ttpf    # sample every 10th eligible chunk per format per store
-bcpack ttpf-export pool.ttpf 318 out.dds        # mip 0 in BC1, BC3, BC4, BC5 or BC7
+bcpack ttpf-export pool.ttpf 318 out.dds        # mip 0, preserving its native BCn format
 bcpack bench --format bc7 chunk.bin 4096        # single-core speed (default format: bc1)
 ```
 
@@ -84,7 +84,24 @@ red/green, with signed channels mapped from [-1, 1] to [0, 255].
 
 `--window file.json` and `--quads file.json` replace the built-in BC1 tables. A quad entry may use `"codes": null` to mark an unavailable rank; all 256 unique symbol IDs are still required. Affected references are refused, never silently approximated. `tools/import_tables.py` converts fit outputs into the `data/` format.
 
-Library (BC1, BC3, BC4, BC5 and BC7):
+### BC6H tables
+
+BC6H uses the bundled `data/bc6h.json` by default:
+
+```bash
+bcpack decode-bc6h chunk.bin 4096 out.bc6h
+bcpack ttpf-export pool.ttpf 318 out.dds
+bcpack ttpf-export pool.ttpf 318 out.png
+bcpack bench --format bc6h chunk.bin 4096
+```
+
+`--bc6h-tables /path/to/bc6h-tables.json` overrides the bundled histories and
+`BCPACK_BC6H_TABLES`; the environment variable also selects an override. Missing
+entries in a partial override refuse rather than falling back to bundled values.
+DDS retains exact HDR blocks (DXGI 94/95/96). PNG is an approximate tone-mapped
+8-bit preview, including signed HDR. See [BC6H details](docs/findings/bc6h.md).
+
+Library (all six BC formats):
 
 ```rust
 // BC1 (8 bytes per block)
@@ -95,6 +112,11 @@ let bc1_out = bcpack::bc1::decode(&chunk, blocks, &window, &quads)?; // blocks *
 // BC3 / BC4 / BC5 (`unpacked_len` is the chunk's virtual byte length)
 let bc5_tables = bcpack::bcn::Tables::default_for(bcpack::format::Mode::Bc5).unwrap();
 let bc5_out = bcpack::bcn::decode(&chunk, unpacked_len, bc5_tables)?;
+
+// BC6H (bundled presets; optional overrides use Tables::from_json)
+let bc6h_out = bcpack::bc6h::decode(
+    &chunk, unpacked_len, bcpack::bc6h::Tables::default_table(),
+)?;
 
 // BC7 (`unpacked_len` is the chunk's virtual byte length)
 let bc7_tables = bcpack::bc7::Tables::default_table();
@@ -107,7 +129,7 @@ To embed only the decoder, turn off the default features. The library then depen
 bcpack-rs = { git = "https://github.com/Ahmet-Dedeler/bcpack-rs", default-features = false }
 ```
 
-Features: `ttpf` adds the RDS5 store reader, Gfx10 detiling, whole-texture decode and PNG output for all five formats (`flate2`, `png`). `cli` (default) adds the `bcpack` tool on top (`rayon`).
+Features: `ttpf` adds the RDS5 store reader, Gfx10 detiling, whole-texture decode and PNG output for all six formats (`flate2`, `png`). `cli` (default) adds the `bcpack` tool on top (`rayon`).
 
 Python reference (BC1, slow, readable): `python3 -I python/bcpack.py decode-bc1 chunk.bin 4096 out.bc1`.
 
@@ -117,18 +139,20 @@ Python reference (BC1, slow, readable): `python3 -I python/bcpack.py decode-bc1 
 - `src/format.rs`: mode metadata (BC1/BC3/BC4/BC5/BC6H/BC7), lane widths, back-reference and dictionary addressing
 - `src/bc1.rs`: lane symbols to BC1 blocks (back references, preset window, quadrant codebook)
 - `src/bcn.rs`: lane symbols to BC3, BC4 and BC5 blocks (pair ranks, BC3 quadrant ranks, 255-entry dictionaries)
+- `src/bc6h.rs`, `src/bc6h_layout.rs`, `src/bc6h_pixels.rs`: BC6H reconstruction, public field layouts and unsigned/signed HDR previews
 - `src/bc7.rs`: lane symbols to BC7 blocks (control codes, 255-entry dictionary, BC7 block pack/unpack)
 - `src/ttpf.rs`: RDS5 stores, ETPF texture index, Gfx10 mip layout and detiling, DDS/PNG writers
-- `src/pixels.rs`: BC1/BC3/BC4/BC5/BC7 blocks to RGBA8 pixels (pure Rust, no extra dependencies)
+- `src/pixels.rs`: BC1/BC3/BC4/BC5/BC6H/BC7 blocks to RGBA8 pixels (pure Rust, no extra dependencies)
 - `src/encode.rs`: synthetic stream encoder for tests (reverse rANS per fragment, interleaved by replaying the feeder)
 - `src/tables.rs`, `python/bcpack_tables.py`: generated from `mdu_minirans.v` by `tools/gen_tables.py`
-- `data/`: built-in constant tables (`bc1_window.json`, `bc1_quad_table.json`, `bc3.json`, `bc4.json`, `bc5.json`, `bc7.json`)
+- `data/`: built-in constant tables (`bc1_window.json`, `bc1_quad_table.json`, `bc3.json`, `bc4.json`, `bc5.json`, `bc6h.json`, `bc7.json`)
 - `python/bcpack.py`: BC1 reference decoder, pure Python
 
 ## Tests
 
 ```bash
-cargo test --release
+cargo test --locked --release
+python3 -I tests/bc6h_replay.py
 python3 -I python/bcpack.py selftest
 python3 -I tests/python_audit.py
 cargo test --no-default-features

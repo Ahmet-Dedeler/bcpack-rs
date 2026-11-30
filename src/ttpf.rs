@@ -406,12 +406,12 @@ pub(crate) fn mip_chain(
     let px = |i: u32| ((w >> i).max(1), (h >> i).max(1));
     let el = |i: u32| (px(i).0.div_ceil(4), px(i).1.div_ceil(4));
     let mut tail = mips;
-    if mips > 1 {
-        for i in 0..mips {
-            if el(i).0 <= bw / 2 && el(i).1 <= bh && mips - i <= max_in_tail {
-                tail = i;
-                break;
-            }
+    // A small allocation can live entirely in the mip tail even when it
+    // exposes only one mip. Skipping the tail then reads unrelated tile bytes.
+    for i in 0..mips {
+        if el(i).0 <= bw / 2 && el(i).1 <= bh && mips - i <= max_in_tail {
+            tail = i;
+            break;
         }
     }
     let (mw, mh) = (64 / elem as u32, 4); // a 256-byte micro block
@@ -654,5 +654,27 @@ mod tests {
         let p = bc1_palette(0x0000, 0xFFFF);
         assert_eq!(p[2][..3], [127, 127, 127]);
         assert_eq!(p[3], [0, 0, 0, 0]);
+    }
+}
+
+#[cfg(test)]
+mod mip_tests {
+    use super::*;
+
+    #[test]
+    fn single_mip_allocations_can_start_in_the_tail() {
+        for (mode, width, origin) in [
+            (Mode::Bc6h, 16, 32),
+            (Mode::Bc6h, 32, 32),
+            (Mode::Bc6h, 33, 0),
+            (Mode::Bc1, 16, 64),
+            (Mode::Bc1, 64, 64),
+            (Mode::Bc1, 65, 0),
+        ] {
+            let (mips, total) = mip_chain(mode, 1, width, 16, 1).unwrap();
+            assert_eq!((mips[0].off, mips[0].ox, mips[0].oy), (0, origin, 0));
+            assert_eq!(total, 4096);
+            assert_eq!((mips[0].w, mips[0].h), (width, 16));
+        }
     }
 }
