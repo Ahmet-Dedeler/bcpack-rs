@@ -386,3 +386,392 @@ fn cli_exports_full_chain_and_selected_mip_and_preserves_output_on_error() {
     fs::remove_file(dest).unwrap();
     fs::remove_file(png).unwrap();
 }
+
+// Each physical allocation is appended explicitly, independently of the decoder's
+// selected-surface offset formula. Expected blocks identify mip, surface and cell.
+fn surface_image(dxgi: u32, tm: u32, count: u32) -> (Vec<u8>, Vec<Vec<Vec<u8>>>) {
+    let (mode, _) = bcpack::pixels::mode_from_dxgi(dxgi).unwrap();
+    let cube = tm >= 9;
+    let tile = if cube { 1 } else { tm };
+    let size = if tm == 12 { 512 } else { 256 };
+    let mips = if tm == 12 { 10 } else { 9 };
+    let bpe = mode.block_bytes();
+    let (places, stride) = ttpf::mip_chain(mode, tile, size, size, mips).unwrap();
+    let pattern = match (bpe, tile) {
+        (8, 0) => "xyxxyyxyxyxyx",
+        (8, _) => "xyyxxyxyx",
+        (16, 0) => "xyxyyxyxyxyx",
+        _ => "yyxxyxyx",
+    };
+    let mut chains = Vec::new();
+    let mut expected = Vec::new();
+    for slice in 0..count {
+        let mut chain = vec![0; stride as usize];
+        let mut levels = Vec::new();
+        for (mip, p) in places.iter().enumerate() {
+            let (bw, bh) = (p.w.div_ceil(4) as usize, p.h.div_ceil(4) as usize);
+            let (pw, ph) = (p.pw as usize / 4, p.ph as usize / 4);
+            let (ox, oy) = (p.ox as usize / 4, p.oy as usize / 4);
+            let mut want = vec![0; bw * bh * bpe];
+            for (i, value) in want.iter_mut().enumerate() {
+                *value = (slice as usize * 43 + mip * 19 + i * 7 + i / bpe * 11) as u8;
+            }
+            for (stored, linear) in ttpf::untile_order(p.len as usize / bpe, pw, ph, pattern)
+                .into_iter()
+                .enumerate()
+            {
+                let linear = linear.unwrap();
+                let (x, y) = (linear % pw, linear / pw);
+                if x >= ox && x < ox + bw && y >= oy && y < oy + bh {
+                    let at = p.off as usize + stored * bpe;
+                    let src = ((y - oy) * bw + x - ox) * bpe;
+                    chain[at..at + bpe].copy_from_slice(&want[src..src + bpe]);
+                }
+            }
+            levels.push(want);
+        }
+        chains.push(chain);
+        expected.push(levels);
+    }
+    let mut physical = Vec::new();
+    if cube {
+        // Earlier partial snapshots deliberately differ from the final snapshot.
+        physical.resize((tm - 9) as usize * 4096, 0xee);
+        for chain in &chains {
+            physical.extend_from_slice(chain);
+        }
+    } else {
+        let mut allocations: Vec<_> = places.iter().map(|p| (p.off, p.len)).collect();
+        allocations.sort_unstable();
+        allocations.dedup();
+        for (off, len) in allocations {
+            for chain in &chains {
+                physical.extend_from_slice(&chain[off as usize..(off + len) as usize]);
+            }
+        }
+    }
+    let chunks: Vec<_> = physical
+        .chunks(4096)
+        .enumerate()
+        .map(|(i, b)| {
+            if i % 2 == 0 {
+                (0, 4096, b.to_vec())
+            } else {
+                (0x20, 4096, compressed(b))
+            }
+        })
+        .collect();
+    let mut d = image(&chunks, size, size, mips, dxgi);
+    let etpf = get(&d, 16) as usize * 256;
+    put(
+        &mut d,
+        etpf + 20,
+        (dxgi << 3) | ((count - 1) << 10) | ((if cube { 2 } else { 1 }) << 21) | (tm << 24),
+    );
+    (d, expected)
+}
+
+#[test]
+fn array_surfaces_reorder_mip_major_storage_for_all_six_formats() {
+    let window = bc1::Window::default_table();
+    let quads = bc1::QuadTable::default_table();
+    for dxgi in [71, 77, 80, 83, 95, 98] {
+        for tm in 0..=3 {
+            let (image, want) = surface_image(dxgi, tm, 3);
+            let store = Store::from_bytes(image).unwrap();
+            let tex = &store.textures().unwrap()[0];
+            let mut decoder = TextureDecoder::new(&store, &window, &quads);
+            let surfaces = decoder.subresources(tex).unwrap();
+            for (slice, levels) in surfaces.iter().enumerate() {
+                for (mip, level) in levels.iter().enumerate() {
+                    assert_eq!(
+                        level.blocks, want[slice][mip],
+                        "dxgi {dxgi}, tile {tm}, slice {slice}, mip {mip}"
+                    );
+                }
+            }
+            let chains: Vec<Vec<&[u8]>> = surfaces
+                .iter()
+                .map(|s| s.iter().map(|m| m.blocks.as_slice()).collect())
+                .collect();
+            let refs: Vec<_> = chains.iter().map(Vec::as_slice).collect();
+            let dds = ttpf::dds_subresources(&refs, 256, 256, dxgi, false).unwrap();
+            assert_eq!(
+                (get(&dds, 128), get(&dds, 136), get(&dds, 140)),
+                (dxgi, 0, 3)
+            );
+            assert_eq!(
+                dds[148..],
+                want.iter().flatten().flatten().copied().collect::<Vec<_>>()
+            );
+            assert_ne!(surfaces[0][0].blocks, surfaces[1][0].blocks);
+            assert!(decoder.mip(tex, 0).is_err());
+            assert!(decoder.subresource(tex, 0, 3).is_err());
+        }
+    }
+}
+
+#[test]
+fn cube_snapshots_faces_and_cube_arrays_preserve_dds_order() {
+    let window = bc1::Window::default_table();
+    let quads = bc1::QuadTable::default_table();
+    for (dxgi, tm, count) in [
+        (71, 9, 6),
+        (77, 10, 6),
+        (80, 11, 6),
+        (83, 12, 6),
+        (95, 11, 6),
+        (98, 12, 12),
+    ] {
+        let (image, want) = surface_image(dxgi, tm, count);
+        let store = Store::from_bytes(image).unwrap();
+        let tex = &store.textures().unwrap()[0];
+        let mut decoder = TextureDecoder::new(&store, &window, &quads);
+        let surfaces = decoder.subresources(tex).unwrap();
+        for (slice, levels) in surfaces.iter().enumerate() {
+            for (mip, level) in levels.iter().enumerate() {
+                assert_eq!(
+                    level.blocks, want[slice][mip],
+                    "dxgi {dxgi}, tile {tm}, face {slice}, mip {mip}"
+                );
+            }
+        }
+        let chains: Vec<Vec<&[u8]>> = surfaces
+            .iter()
+            .map(|s| s.iter().map(|m| m.blocks.as_slice()).collect())
+            .collect();
+        let refs: Vec<_> = chains.iter().map(Vec::as_slice).collect();
+        let dds = ttpf::dds_subresources(&refs, tex.width, tex.height, dxgi, true).unwrap();
+        assert_eq!(
+            (get(&dds, 136), get(&dds, 140), get(&dds, 112)),
+            (4, count / 6, 0xfe00)
+        );
+        assert_eq!(
+            dds[148..],
+            want.iter().flatten().flatten().copied().collect::<Vec<_>>()
+        );
+        assert_ne!(want[0][0], want[1][0]);
+    }
+}
+
+#[test]
+fn surface_bounds_metadata_and_dds_shapes_refuse() {
+    let window = bc1::Window::default_table();
+    let quads = bc1::QuadTable::default_table();
+    let (image, _) = surface_image(71, 10, 6);
+    let store = Store::from_bytes(image).unwrap();
+    let tex = store.textures().unwrap().remove(0);
+    let mut decoder = TextureDecoder::new(&store, &window, &quads);
+    for damage in 0..9 {
+        let mut t = tex.clone();
+        match damage {
+            0 => t.array_size = 5,
+            1 => t.array_size = 0,
+            2 => t.array_size = 2052,
+            3 => t.height /= 2,
+            4 => t.vstart += 4096,
+            5 => t.vstart = store.vsize - 4096,
+            6 => t.dimension = 3,
+            7 => t.tile_mode = 8,
+            _ => {
+                t.mips = 1;
+                t.width = 4;
+                t.height = 4;
+            }
+        }
+        assert!(decoder.subresource(&t, 0, 0).is_err(), "damage {damage}");
+    }
+    assert!(decoder.subresource(&tex, tex.mips, 0).is_err());
+    assert!(decoder.subresource(&tex, 0, 6).is_err());
+    let b = [0u8; 8];
+    let one: &[&[u8]] = &[&b];
+    let empty: &[&[u8]] = &[];
+    for surfaces in [
+        vec![],
+        vec![empty],
+        vec![one, empty],
+        vec![one; 5],
+        vec![one; 7],
+    ] {
+        assert!(ttpf::dds_subresources(&surfaces, 4, 4, 71, true).is_err());
+    }
+    assert!(ttpf::dds_subresources(&[one; 6], 4, 8, 71, true).is_err());
+    assert!(ttpf::dds_subresources(&[one, empty], 4, 4, 71, false).is_err());
+    // A mip selection cannot mask a truncated final surface allocation.
+    let (image, _) = surface_image(71, 0, 3);
+    let mut store = Store::from_bytes(image).unwrap();
+    store.vsize -= 4096;
+    store.chunks.pop();
+    let t = &store.textures().unwrap()[0];
+    assert!(TextureDecoder::new(&store, &window, &quads)
+        .subresource(t, 8, 0)
+        .is_err());
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn cli_surface_face_and_cube_selection_and_output_preservation() {
+    use std::process::Command;
+    for (tm, count) in [(0, 3), (10, 12)] {
+        let (image, want) = surface_image(71, tm, count);
+        let temp = Temp::new(&image);
+        let out = Temp(temp.0.with_extension("dds"));
+        let run = |options: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_bcpack"))
+                .arg("ttpf-export")
+                .args(options)
+                .arg(&temp.0)
+                .arg("0")
+                .arg(&out.0)
+                .output()
+                .unwrap()
+        };
+        assert!(run(&[]).status.success());
+        let raw = fs::read(&out.0).unwrap();
+        assert_eq!(
+            raw[148..],
+            want.iter().flatten().flatten().copied().collect::<Vec<_>>()
+        );
+        assert!(run(&["--mip", "2"]).status.success());
+        let selected = fs::read(&out.0).unwrap();
+        assert_eq!(get(&selected, 28), 1);
+        assert_eq!(
+            selected[148..],
+            want.iter()
+                .flat_map(|s| s[2].iter().copied())
+                .collect::<Vec<_>>()
+        );
+        let preview = Temp(temp.0.with_extension("png"));
+        for (options, surface, mip) in if tm == 10 {
+            vec![
+                (vec![], 0, 0),
+                (vec!["--cube", "1"], 6, 0),
+                (vec!["--cube", "1", "--face", "nz", "--mip", "2"], 11, 2),
+            ]
+        } else {
+            vec![(vec![], 0, 0), (vec!["--slice", "2", "--mip", "2"], 2, 2)]
+        } {
+            let result = Command::new(env!("CARGO_BIN_EXE_bcpack"))
+                .arg("ttpf-export")
+                .args(options)
+                .arg(&temp.0)
+                .arg("0")
+                .arg(&preview.0)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let raw = fs::read(&preview.0).unwrap();
+            let mut reader = png::Decoder::new(std::io::Cursor::new(raw))
+                .read_info()
+                .unwrap();
+            let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+            let frame = reader.next_frame(&mut pixels).unwrap();
+            let size = 256 >> mip;
+            assert_eq!((frame.width, frame.height), (size, size));
+            let expected = bcpack::pixels::blocks_to_rgba(
+                Mode::Bc1,
+                false,
+                &want[surface][mip as usize],
+                (size / 4) as usize,
+                (size / 4) as usize,
+                size as usize,
+                size as usize,
+            )
+            .unwrap();
+            assert_eq!(pixels, expected);
+        }
+        assert!(run(&["--slice", "1", "--mip", "2"]).status.success());
+        let raw = fs::read(&out.0).unwrap();
+        assert_eq!(raw[128..], want[1][2]);
+        if tm == 10 {
+            assert!(run(&["--cube", "1"]).status.success());
+            let raw = fs::read(&out.0).unwrap();
+            assert_eq!((get(&raw, 136), get(&raw, 140)), (4, 1));
+            assert_eq!(
+                raw[148..],
+                want[6..]
+                    .iter()
+                    .flatten()
+                    .flatten()
+                    .copied()
+                    .collect::<Vec<_>>()
+            );
+            for (face, name) in ["px", "nx", "py", "ny", "pz", "nz"].iter().enumerate() {
+                assert!(run(&["--cube", "1", "--face", name, "--mip", "1"])
+                    .status
+                    .success());
+                assert_eq!(fs::read(&out.0).unwrap()[128..], want[6 + face][1]);
+            }
+        }
+        let saved = fs::read(&out.0).unwrap();
+        for args in [
+            vec!["--slice", "999"],
+            vec!["--slice", "-1"],
+            vec!["--face", "bad"],
+            vec!["--cube", "2"],
+            vec!["--slice", "0", "--face", "px"],
+            vec!["--mip", "31"],
+        ] {
+            assert!(!run(&args).status.success());
+            assert_eq!(fs::read(&out.0).unwrap(), saved);
+        }
+    }
+}
+
+#[test]
+fn bcpack_array_and_cube_tails_share_one_decoded_chunk_for_every_format() {
+    let window = bc1::Window::default_table();
+    let quads = bc1::QuadTable::default_table();
+    for dxgi in [71, 77, 80, 83, 95, 98] {
+        let (mode, _) = bcpack::pixels::mode_from_dxgi(dxgi).unwrap();
+        let bpe = mode.block_bytes();
+        let size = 6 * 4096;
+        let (chunk, _) = bcpack::encode::synthetic(mode, 17, size / bpe, 128);
+        let expected = bcpack::decode_chunk(mode, &chunk, size / bpe, &window, &quads)
+            .unwrap()
+            .blocks;
+        for (tm, dimension) in [(1, 1), (9, 2)] {
+            let mut raw = image(&[(mode.codec(), size, chunk.clone())], 16, 16, 5, dxgi);
+            let at = get(&raw, 16) as usize * 256;
+            put(
+                &mut raw,
+                at + 20,
+                (dxgi << 3) | (5 << 10) | (dimension << 21) | (tm << 24),
+            );
+            let store = Store::from_bytes(raw).unwrap();
+            let tex = &store.textures().unwrap()[0];
+            let mut decoder = TextureDecoder::new(&store, &window, &quads);
+            let surfaces = decoder.subresources(tex).unwrap();
+            let (places, _) = ttpf::mip_chain(mode, 1, 16, 16, 5).unwrap();
+            let pat = if bpe == 8 { "xyyxxyxyx" } else { "yyxxyxyx" };
+            for (slice, levels) in surfaces.iter().enumerate() {
+                for (mip, level) in levels.iter().enumerate() {
+                    let p = &places[mip];
+                    let pw = p.pw as usize / 4;
+                    let ph = p.ph as usize / 4;
+                    let mut want = vec![0; level.blocks.len()];
+                    for (stored, linear) in ttpf::untile_order(4096 / bpe, pw, ph, pat)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let linear = linear.unwrap();
+                        let (x, y) = (linear % pw, linear / pw);
+                        let (ox, oy) = (p.ox as usize / 4, p.oy as usize / 4);
+                        if x >= ox && x < ox + level.bw && y >= oy && y < oy + level.bh {
+                            let dst = ((y - oy) * level.bw + x - ox) * bpe;
+                            let src = slice * 4096 + stored * bpe;
+                            want[dst..dst + bpe].copy_from_slice(&expected[src..src + bpe]);
+                        }
+                    }
+                    assert_eq!(level.blocks, want);
+                }
+            }
+            assert_eq!(decoder.bcpack_chunks, 1);
+            assert_eq!(decoder.cache_hits, 29);
+        }
+    }
+}

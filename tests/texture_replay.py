@@ -41,5 +41,27 @@ class ReplayTests(unittest.TestCase):
             with self.assertRaises(ValueError):check.check_dds(bad,row)
         with self.assertRaises(ValueError):check.check_dds(raw,{**row,"dxgi":72})
 
+    def test_array_cube_shapes_headers_and_wrong_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for cube,count in ((False,3),(True,6),(True,12)):
+                levels=[[bytes([slice*7+mip])*8 for mip in range(3)]for slice in range(count)]
+                row={"pool":"test.ttpf","index":0,"width":4,"height":4,"dxgi":71,"cube":cube,
+                     "slices":[[hashlib.sha256(b).hexdigest()for b in s]for s in levels]}
+                manifest={"format":"bcpack-texture-cases-v1","cases":[row]}
+                check.cases_from_manifest(manifest,Path(tmp).resolve())
+                raw=bytearray(148);raw[:4]=b"DDS ";raw[84:88]=b"DX10"
+                for at,value in ((4,124),(12,4),(16,4),(28,3),(76,32),(108,0x401008),(112,0xfe00 if cube else 0),
+                                 (128,71),(132,3),(136,4 if cube else 0),(140,count//6 if cube else count)):
+                    struct.pack_into("<I",raw,at,value)
+                payload=b"".join(b for s in levels for b in s);check.check_dds(raw+payload,row)
+                wrong=b"".join(levels[s][m]for m in range(3)for s in range(count))
+                with self.assertRaises(ValueError):check.check_dds(raw+wrong,row)
+                for at in (136,140):
+                    bad=raw.copy();struct.pack_into("<I",bad,at,99)
+                    with self.assertRaises(ValueError):check.check_dds(bad+payload,row)
+                for changes in ({"slices":[]},{"cube":1},{"mips":["0"*64]},
+                                {"slices":[row["slices"][0],[]]}):
+                    with self.assertRaises(ValueError):check.chains_from_row({**row,**changes})
+
 
 if __name__=="__main__":unittest.main()

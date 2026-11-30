@@ -196,9 +196,21 @@ Status: **verified** (Gfx10 order beats row-major in 3,243/3,244 textures on a q
 - Unknown controls, missing entries in explicit partial table overrides, malformed
   entropy and nonzero trailing padding are errors. Diagnostic assembly APIs may
   expose bytes with unknown counts; those bytes are not successful strict decodes.
-- Pool export currently supports single-slice 2D BC textures with tile modes 0–3.
-  Array, cubemap and volume export remain unsupported. The Python reference
-  implements BC1 only; the Rust library and CLI implement all six formats.
+- Pool export supports 2D BC textures and arrays (native dimension 1, tile modes
+  0–3) and cubemaps (dimension 2, tile modes 9–12). Ordinary arrays store each
+  physical mip allocation across all slices before the next larger allocation;
+  tail mips share one tile per slice. Cubes use complete slice-major chains in
+  the final snapshot, beginning at chunk `first + tile_mode - 9`, where `first`
+  starts exactly at the descriptor virtual address. Earlier snapshots are skipped.
+  The complete declared extent must fit the store even for selected exports.
+  Unsupported dimensions, incomplete cube face groups and missing snapshots refuse.
+- DDS writes every mip of one surface before the next surface. Cube faces follow
+  +X,-X,+Y,-Y,+Z,-Z order. Arrays/cubes use DX10 headers; cube arraySize counts
+  cubes, not faces. Slice/face selection produces a 2D DDS. See
+  [Microsoft's DX10 header](https://learn.microsoft.com/en-us/windows/win32/direct3ddds/dds-header-dxt10)
+  and [cube layout](https://learn.microsoft.com/en-us/windows/win32/direct3ddds/dds-file-layout-for-cubic-environment-maps).
+- Volumes remain unsupported. The Python reference implements BC1 only; the Rust
+  library and CLI implement all six formats.
 
 The historical observation that three-colour BC1 blocks (`c0 <= c1`) fit a
 lower mip less well is not evidence for an additional BCPack table. That older

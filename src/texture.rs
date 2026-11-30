@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // If you copy, vendor or port this file, keep this header and credit bcpack-rs in your README.
 //! Whole-texture decode from an RDS5 store (feature `ttpf`).
+//! Array/cube layouts adapted from gta6x (MIT), Copyright (c) 2026 HolyRoses; see LICENSE-gta6x.
 
 use crate::{bc1, bc6h, decode_chunk_with_bc6h_tables, ttpf};
 use std::{
@@ -139,31 +140,85 @@ impl<'a> TextureDecoder<'a> {
         Ok(data)
     }
 
-    /// Decode one selected mip. Arrays, cubemaps and volumes remain unsupported.
-    pub fn mip(&mut self, tex: &ttpf::Texture, mip: u32) -> io::Result<MipLevel> {
+    /// Decode one mip of one stored 2D surface. Cube surfaces use DDS face order:
+    /// +X, -X, +Y, -Y, +Z, -Z, repeated for each cube in an array.
+    pub fn subresource(
+        &mut self,
+        tex: &ttpf::Texture,
+        mip: u32,
+        slice: u32,
+    ) -> io::Result<MipLevel> {
         let mode = ttpf::texture_mode(tex.dxgi)
             .ok_or_else(|| bad(format!("unsupported DXGI format {}", tex.dxgi)))?;
-        if tex.dimension != 1 || tex.array_size != 1 || tex.tile_mode > 3 {
-            return Err(bad(format!("texture {}: unsupported texture layout (dxgi {}, array {}, tile mode {}, dimension {})",
-                tex.index, tex.dxgi, tex.array_size, tex.tile_mode, tex.dimension)));
+        let cube = tex.is_cube();
+        if tex.dimension != if cube { 2 } else { 1 }
+            || tex.array_size == 0
+            || tex.array_size > 2048
+            || (!cube && tex.tile_mode > 3)
+            || (cube && (tex.width != tex.height || !tex.array_size.is_multiple_of(6)))
+        {
+            return Err(bad(
+                "unsupported texture dimensions, surface count or tile mode",
+            ));
         }
         let max_mips = u32::BITS - tex.width.max(tex.height).leading_zeros();
-        if tex.mips > max_mips || mip >= tex.mips {
-            return Err(bad("invalid mip count or mip index"));
+        if tex.mips == 0 || tex.mips > max_mips || mip >= tex.mips || slice >= tex.array_size {
+            return Err(bad("invalid mip count, mip index or slice index"));
         }
-        let (levels, _) = ttpf::mip_chain_with_non_tail(
+        // Cubes retain complete slice-major faces in the final snapshot. Earlier
+        // chunk starts are partial snapshots, not additional faces or mip data.
+        let tile_mode = if cube { 1 } else { tex.tile_mode };
+        let (levels, stride) = ttpf::mip_chain_with_non_tail(
             mode,
-            tex.tile_mode,
+            tile_mode,
             tex.width,
             tex.height,
             tex.mips,
             tex.non_tail,
         )
         .ok_or_else(|| bad("unsupported mip layout"))?;
+        // Each nonzero offset owns one allocation; all zero-offset tail
+        // entries share the first allocation (also true without a tail).
+        let units = 1 + levels.iter().filter(|p| p.off != 0).count();
+        if cube && (tex.tile_mode - 8) as usize > units {
+            return Err(bad("cube snapshot count exceeds mip allocations"));
+        }
+        let base = if cube {
+            let first = self
+                .store
+                .chunks
+                .binary_search_by_key(&tex.vstart, |c| c.vstart)
+                .map_err(|_| bad("cube snapshot must start at a chunk boundary"))?;
+            self.store
+                .chunks
+                .get(first + (tex.tile_mode - 9) as usize)
+                .ok_or_else(|| bad("missing final cube snapshot"))?
+                .vstart
+                - tex.vstart
+        } else {
+            0
+        };
+        let total = stride
+            .checked_mul(tex.array_size as u64)
+            .and_then(|n| n.checked_add(base))
+            .and_then(|n| n.checked_add(tex.vstart))
+            .ok_or_else(|| bad("texture extent overflow"))?;
+        // A selected face/mip must not hide an incomplete declared allocation.
+        self.store.locate(tex.vstart, total)?;
         let p = &levels[mip as usize];
+        let offset = if cube {
+            base.checked_add(stride * slice as u64)
+                .and_then(|n| n.checked_add(p.off))
+        } else {
+            // Ordinary arrays are level-major, with one tail tile per slice.
+            p.off
+                .checked_mul(tex.array_size as u64)
+                .and_then(|n| n.checked_add(p.len * slice as u64))
+        }
+        .ok_or_else(|| bad("subresource offset overflow"))?;
         let a = tex
             .vstart
-            .checked_add(p.off)
+            .checked_add(offset)
             .ok_or_else(|| bad("virtual start overflow"))?;
         let end = a
             .checked_add(p.len)
@@ -182,7 +237,7 @@ impl<'a> TextureDecoder<'a> {
                 .ok_or_else(|| bad("decoded range exceeds chunk"))?;
             gfx10.extend_from_slice(range);
         }
-        let (blocks, bw, bh) = ttpf::detile_checked(mode, &gfx10, p, tex.tile_mode)?;
+        let (blocks, bw, bh) = ttpf::detile_checked(mode, &gfx10, p, tile_mode)?;
         Ok(MipLevel {
             blocks,
             bw,
@@ -193,6 +248,35 @@ impl<'a> TextureDecoder<'a> {
             bcpack_chunks: self.bcpack_chunks - before,
             unfitted_blocks: 0,
         })
+    }
+
+    /// Decode a full mip chain of one explicitly selected surface.
+    pub fn slice_mips(&mut self, tex: &ttpf::Texture, slice: u32) -> io::Result<Vec<MipLevel>> {
+        if tex.mips == 0 || tex.mips > 32 {
+            return Err(bad("invalid mip count"));
+        }
+        (0..tex.mips)
+            .map(|mip| self.subresource(tex, mip, slice))
+            .collect()
+    }
+
+    /// Decode all surfaces, each containing its complete largest-first mip chain.
+    pub fn subresources(&mut self, tex: &ttpf::Texture) -> io::Result<Vec<Vec<MipLevel>>> {
+        // Validate before collecting an untrusted surface count.
+        let first = self.slice_mips(tex, 0)?;
+        let mut surfaces = vec![first];
+        for slice in 1..tex.array_size {
+            surfaces.push(self.slice_mips(tex, slice)?);
+        }
+        Ok(surfaces)
+    }
+
+    /// Single-surface convenience API; arrays/cubes require explicit selection.
+    pub fn mip(&mut self, tex: &ttpf::Texture, mip: u32) -> io::Result<MipLevel> {
+        if tex.array_size != 1 || tex.is_cube() {
+            return Err(bad("array/cube requires subresource selection"));
+        }
+        self.subresource(tex, mip, 0)
     }
 
     /// Decode all declared levels, largest first, reusing shared chunks and mip tails.

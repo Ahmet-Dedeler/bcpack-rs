@@ -19,8 +19,9 @@ Usage:
       in stream order (= stored Gfx10 tile order).
   bcpack symbols [--format FORMAT] <chunk.bin> <blocks>
       Print the decoded lane symbol streams, one line per lane.
-  bcpack ttpf-export [--mip N] <store.ttpf> <texture_index> <out.dds|out.png>
-      DDS: all mips by default; PNG: mip 0. --mip selects one level for either output.
+  bcpack ttpf-export [--mip N] [--slice N | --cube N] [--face FACE] <store.ttpf> <texture_index> <out.dds|out.png>
+      DDS: all surfaces/mips; PNG: surface 0/mip 0. --slice selects a flat surface.
+      --cube selects a cube; --face px|nx|py|ny|pz|nz selects a face (cube 0 by default).
   bcpack scan [--jobs N] [--every K] [--max-blocks N] [--emit DIR] <store.ttpf>...
       Sample every K-th chunk within each supported format and report convergence and speed.
   bcpack bench [--format FORMAT] <chunk.bin> <blocks> [seconds]
@@ -50,6 +51,9 @@ struct Opts {
     max_blocks: usize,
     emit: Option<PathBuf>,
     mip: Option<u32>,
+    slice: Option<u32>,
+    cube: Option<u32>,
+    face: Option<u32>,
 }
 
 fn parse(command: &str, args: &[String]) -> Opts {
@@ -65,6 +69,9 @@ fn parse(command: &str, args: &[String]) -> Opts {
         max_blocks: usize::MAX,
         emit: None,
         mip: None,
+        slice: None,
+        cube: None,
+        face: None,
     };
     let mut bc6h_path = std::env::var_os("BCPACK_BC6H_TABLES").map(PathBuf::from);
     let mut i = 0;
@@ -95,6 +102,30 @@ fn parse(command: &str, args: &[String]) -> Opts {
                     die("--mip applies to ttpf-export");
                 }
                 o.mip = Some(val(i).parse().unwrap_or_else(|_| die("bad --mip")));
+                i += 2;
+            }
+            "--slice" | "--cube" | "--face" => {
+                if command != "ttpf-export" {
+                    die("surface selectors apply to ttpf-export");
+                }
+                let value = val(i);
+                match args[i].as_str() {
+                    "--slice" => {
+                        o.slice = Some(value.parse().unwrap_or_else(|_| die("bad --slice")))
+                    }
+                    "--cube" => o.cube = Some(value.parse().unwrap_or_else(|_| die("bad --cube"))),
+                    _ => {
+                        o.face = Some(match value.to_ascii_lowercase().as_str() {
+                            "px" | "+x" => 0,
+                            "nx" | "-x" => 1,
+                            "py" | "+y" => 2,
+                            "ny" | "-y" => 3,
+                            "pz" | "+z" => 4,
+                            "nz" | "-z" => 5,
+                            _ => die("face must be px, nx, py, ny, pz or nz"),
+                        })
+                    }
+                }
                 i += 2;
             }
             "--bc6h-tables" => {
@@ -269,13 +300,42 @@ fn cmd_export(o: &Opts) {
     }
     let mut decoder = bcpack::TextureDecoder::new(&store, &o.window, &o.quads)
         .with_bc6h_tables(o.bc6h_tables_for(mode));
-    let levels = if png || o.mip.is_some() {
-        vec![decoder
-            .mip(tex, o.mip.unwrap_or(0))
-            .unwrap_or_else(|e| die(e))]
+    if o.slice.is_some() && (o.cube.is_some() || o.face.is_some()) {
+        die("--slice conflicts with --cube and --face");
+    }
+    if (o.cube.is_some() || o.face.is_some()) && !tex.is_cube() {
+        die("--cube and --face require a cubemap");
+    }
+    let (start, end) = if let Some(slice) = o.slice {
+        if slice >= tex.array_size {
+            die("slice index out of range");
+        }
+        (slice, slice + 1)
+    } else if tex.is_cube() && (o.cube.is_some() || o.face.is_some()) {
+        let cube = o.cube.unwrap_or(0);
+        if cube >= tex.array_size / 6 {
+            die("cube index out of range");
+        }
+        let start = cube * 6 + o.face.unwrap_or(0);
+        (start, start + if o.face.is_some() || png { 1 } else { 6 })
     } else {
-        decoder.mips(tex).unwrap_or_else(|e| die(e))
+        (0, if png { 1 } else { tex.array_size })
     };
+    if tex.array_size == 0 || tex.array_size > 2048 {
+        die("invalid surface count");
+    }
+    let mut surfaces = Vec::new();
+    for slice in start..end {
+        let levels = if png || o.mip.is_some() {
+            vec![decoder
+                .subresource(tex, o.mip.unwrap_or(0), slice)
+                .unwrap_or_else(|e| die(e))]
+        } else {
+            decoder.slice_mips(tex, slice).unwrap_or_else(|e| die(e))
+        };
+        surfaces.push(levels);
+    }
+    let levels = &surfaces[0];
     let m = &levels[0];
     let bytes = if png {
         let rgba = bcpack::pixels::blocks_to_rgba(
@@ -291,16 +351,22 @@ fn cmd_export(o: &Opts) {
         let srgb = matches!(tex.dxgi, 72 | 78 | 94..=96 | 99);
         ttpf::png_rgba_with_srgb(&rgba, m.width, m.height, srgb).unwrap_or_else(|e| die(e))
     } else {
-        let slices: Vec<&[u8]> = levels.iter().map(|m| m.blocks.as_slice()).collect();
-        ttpf::dds_mips(&slices, m.width, m.height, tex.dxgi).unwrap_or_else(|e| die(e))
+        let chains: Vec<Vec<&[u8]>> = surfaces
+            .iter()
+            .map(|levels| levels.iter().map(|m| m.blocks.as_slice()).collect())
+            .collect();
+        let refs: Vec<&[&[u8]]> = chains.iter().map(Vec::as_slice).collect();
+        let cube = tex.is_cube() && o.slice.is_none() && o.face.is_none();
+        ttpf::dds_subresources(&refs, m.width, m.height, tex.dxgi, cube).unwrap_or_else(|e| die(e))
     };
     std::fs::write(out, bytes).unwrap_or_else(|e| die(e));
     eprintln!(
-        "texture {ti}: {}x{} {}, {} mip(s), {} BCPack chunk(s), {} cache hit(s)",
+        "texture {ti}: {}x{} {}, {} mip(s), {} surface(s), {} BCPack chunk(s), {} cache hit(s)",
         m.width,
         m.height,
         mode.name().to_ascii_uppercase(),
         levels.len(),
+        surfaces.len(),
         decoder.bcpack_chunks,
         decoder.cache_hits
     );

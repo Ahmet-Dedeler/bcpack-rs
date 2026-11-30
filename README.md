@@ -27,8 +27,9 @@ Source is offered under `MIT OR Apache-2.0`. The repository contains no game dat
 Bundled defaults matched the reference hashes for **444 game chunks**: 392 frozen
 chunk identities plus 52 additional BC1 samples across 52 pools. Full-chain DDS
 exports matched gta6x for **22 BCPack-backed textures / 188 mips**, covering all six
-formats. Selected lower-mip exports matched too. No tables were fitted or
-validation splits changed. See [texture-export validation](docs/findings/texture-export.md)
+formats. Another **24 arrays/cubemaps / 3,314 subresources** match gta6x,
+including slice and face selection. Cube arrays have synthetic coverage only.
+No tables were fitted or validation splits changed. See [texture-export validation](docs/findings/texture-export.md)
 and the [initial decoder audit](docs/findings/audit.md). No game data is included.
 
 High-level `decode` / `decode_chunk` and exports refuse unknown dependencies. Low-level `assemble` remains a diagnostic API: callers must inspect its unknown counts before using the bytes.
@@ -80,14 +81,26 @@ bcpack scan --jobs 8 --every 10 pools/*.ttpf    # sample every 10th eligible chu
 bcpack ttpf-export pool.ttpf 318 out.dds        # all declared mips, native BCn blocks
 bcpack ttpf-export --mip 2 pool.ttpf 318 mip2.dds # selected mip as a one-level DDS
 bcpack ttpf-export --mip 2 pool.ttpf 318 mip2.png # selected mip preview
+bcpack ttpf-export --slice 3 pool.ttpf 318 slice3.dds # one array slice, all mips
+bcpack ttpf-export --face nz pool.ttpf 318 nz.png # one cube face preview
+bcpack ttpf-export --cube 1 pool.ttpf 318 cube1.dds # one complete cube from a cube array
 bcpack bench --format bc7 chunk.bin 4096        # single-core speed (default format: bc1)
 ```
 
-DDS export includes every declared mip in largest-to-smallest order and preserves
-the original DXGI format, including sRGB, signed channels and HDR. PNG defaults
-to mip 0; `--mip N` selects one level for either output. Missing lower levels
-cause an error; they are never synthesized. Export currently supports single-slice
-2D BC textures with tile modes 0–3; arrays, cubemaps and volumes are refused.
+DDS export includes every declared slice/face and mip, preserving the original
+DXGI format, including sRGB, signed channels and HDR. Each surface stores its
+mips largest first. Arrays and cubemaps use DX10 DDS headers. PNG defaults to
+surface 0, mip 0. Missing levels cause an error; they are never synthesized.
+
+Selectors are zero-based and work for DDS and PNG: `--mip N` selects a level,
+`--slice N` selects a flat surface (also a cube face), `--cube N` selects a cube,
+and `--face px|nx|py|ny|pz|nz` selects a face of cube 0 or the selected cube.
+`--slice` cannot be combined with `--cube` or `--face`. Selecting a single face
+writes an ordinary 2D DDS; selecting a cube retains its six-face declaration.
+`--mip` alone retains all surfaces in DDS. PNG with `--cube` previews its +X face.
+
+Pool export supports 2D BC textures and arrays with tile modes 0–3, plus cube
+snapshot layouts 9–12. Volumes and other layouts are refused.
 
 Pool files are read with seeks instead of being loaded in full. Texture decoding
 shares a 64 MiB byte-bounded chunk cache, including shared mip tails. Store reading

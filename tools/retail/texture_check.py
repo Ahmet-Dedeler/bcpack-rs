@@ -8,7 +8,9 @@
 Manifest: {"format":"bcpack-texture-cases-v1", "cases":[
   {"pool":"relative/pool.ttpf", "index":0, "width":4, "height":4, "dxgi":71,
    "mips":["64 lowercase SHA-256 hex digits per mip, largest first"]}
-]}. No game files are bundled. BCPACK_GAME_ROOT may supply --game-root.
+]}. Arrays/cubes replace "mips" with "slices": [[mip hashes], ...],
+and set "cube": true for cubes (six faces per cube, DDS face order).
+No game files are bundled. BCPACK_GAME_ROOT may supply --game-root.
 """
 import argparse
 import hashlib
@@ -36,10 +38,7 @@ def cases_from_manifest(document, root):
                 raise ValueError(f"invalid {key}")
         if row["index"] < 0 or not 1 <= row["width"] <= 16384 or not 1 <= row["height"] <= 16384 or row["dxgi"] not in BLOCK_BYTES:
             raise ValueError("unsupported dimensions, format or index")
-        hashes = row.get("mips")
-        if (not isinstance(hashes, list) or not 1 <= len(hashes) <= max(row["width"],row["height"]).bit_length()
-                or any(not isinstance(v,str) or len(v)!=64 or any(c not in "0123456789abcdef" for c in v) for v in hashes)):
-            raise ValueError("invalid mip hashes")
+        chains_from_row(row)
         pool = row.get("pool")
         if not isinstance(pool, str) or not pool or Path(pool).is_absolute():
             raise ValueError("pool must be relative to game root")
@@ -50,25 +49,49 @@ def cases_from_manifest(document, root):
     return result
 
 
+def chains_from_row(row):
+    cube = row.get("cube", False)
+    if type(cube) is not bool:
+        raise ValueError("invalid cube flag")
+    if "slices" in row and "mips" in row:
+        raise ValueError("use mips or slices, not both")
+    chains = row.get("slices") if "slices" in row else [row.get("mips")]
+    if (not isinstance(chains,list) or not 1 <= len(chains) <= 2048
+            or (cube and (len(chains)%6 or row["width"]!=row["height"]))):
+        raise ValueError("invalid surface count or cube dimensions")
+    count = None
+    for hashes in chains:
+        if (not isinstance(hashes,list) or not 1 <= len(hashes) <= max(row["width"],row["height"]).bit_length()
+                or (count is not None and len(hashes)!=count)
+                or any(not isinstance(v,str) or len(v)!=64 or any(c not in "0123456789abcdef" for c in v) for v in hashes)):
+            raise ValueError("invalid mip hashes")
+        count = len(hashes)
+    return chains, cube
+
+
 def check_dds(raw, row):
     def u(at): return struct.unpack_from("<I",raw,at)[0]
     if len(raw)<128 or raw[:4]!=b"DDS " or u(4)!=124 or u(76)!=32:
         raise ValueError("invalid DDS header")
-    if (u(16),u(12),u(28))!=(row["width"],row["height"],len(row["mips"])):
+    chains,cube = chains_from_row(row)
+    if (u(16),u(12),u(28))!=(row["width"],row["height"],len(chains[0])):
         raise ValueError("DDS dimensions or mip count mismatch")
-    if row["dxgi"]==71:
+    if row["dxgi"]==71 and len(chains)==1 and not cube:
         if raw[84:88]!=b"DXT1": raise ValueError("expected BC1_UNORM DDS")
         at=128
     else:
-        if len(raw)<148 or raw[84:88]!=b"DX10" or (u(128),u(132),u(136),u(140))!=(row["dxgi"],3,0,1):
+        if len(raw)<148 or raw[84:88]!=b"DX10" or (u(128),u(132),u(136),u(140))!=(row["dxgi"],3,4 if cube else 0,len(chains)//6 if cube else len(chains)):
             raise ValueError("DDS format or resource declaration mismatch")
+        if cube and (u(112)!=0xfe00 or not u(108)&8):
+            raise ValueError("DDS cube caps mismatch")
         at=148
-    for mip,expected in enumerate(row["mips"]):
-        size=((max(1,row["width"]>>mip)+3)//4)*((max(1,row["height"]>>mip)+3)//4)*BLOCK_BYTES[row["dxgi"]]
-        level=raw[at:at+size]
-        if len(level)!=size or hashlib.sha256(level).hexdigest()!=expected:
-            raise ValueError(f"mip {mip}: block hash mismatch")
-        at+=size
+    for surface,hashes in enumerate(chains):
+        for mip,expected in enumerate(hashes):
+            size=((max(1,row["width"]>>mip)+3)//4)*((max(1,row["height"]>>mip)+3)//4)*BLOCK_BYTES[row["dxgi"]]
+            level=raw[at:at+size]
+            if len(level)!=size or hashlib.sha256(level).hexdigest()!=expected:
+                raise ValueError(f"surface {surface}, mip {mip}: block hash mismatch")
+            at+=size
     if at!=len(raw): raise ValueError("DDS has extra payload")
 
 
@@ -91,7 +114,8 @@ def main(argv=None):
                                        env=env,capture_output=True,timeout=180)
                     if run.returncode: raise ValueError("export refused")
                     check_dds(output.read_bytes(),row)
-                    print(f"case {i}: pass ({len(row['mips'])} mips)")
+                    chains,_=chains_from_row(row)
+                    print(f"case {i}: pass ({len(chains)} surfaces, {len(chains[0])} mips)")
                 except (OSError,ValueError,subprocess.TimeoutExpired) as error:
                     failures+=1;print(f"case {i}: FAIL: {error}")
         return int(failures!=0)

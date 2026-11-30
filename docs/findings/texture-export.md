@@ -14,8 +14,13 @@ refuses the chunk. Rust and the Python reference share these data files.
 mip zero. `--mip N` writes one selected level to either format, using that level's
 dimensions. Native BC blocks and DXGI semantics are preserved; no lower mips are
 generated. Missing or invalid levels cause an error before writing the output.
-The current exporter supports single-slice 2D BC1/3/4/5/6H/7 textures with tile
-modes 0–3. Arrays, cubemaps and volumes remain unsupported.
+The exporter supports 2D BC1/3/4/5/6H/7 textures and arrays with tile modes 0–3,
+and dimension-2 cubemaps with snapshot modes 9–12. Volumes remain unsupported.
+DDS defaults to all surfaces. PNG defaults to the first surface. `--slice N`
+selects a flat stored surface; `--face px|nx|py|ny|pz|nz` selects a cube face,
+optionally combined with `--cube N`. Slice selection conflicts with face/cube
+selection. A selected face becomes a 2D DDS; a complete selected cube stays a
+cube. `--mip` can be combined with any surface selector.
 
 ```sh
 bcpack ttpf-export pool.ttpf 318 texture.dds
@@ -76,13 +81,45 @@ std::fs::write("texture.dds", dds)?;
 a checked single-level writer; `ttpf::dds_mips` accepts a complete chain or a
 validated prefix.
 
+## Arrays and cube snapshots
+
+Ordinary arrays are stored allocation-major, smallest first: all slice tail tiles,
+then all slices of each non-tail mip allocation. A surface's source address is
+`vstart + place.off * surface_count + place.len * surface`. DDS serialization
+reorders this to complete largest-first mip chains per surface.
+
+Cubes store the final complete snapshot as one chain per face. Tile modes 9–12
+identify one through four snapshots. The chunk at `first + tile_mode - 9` supplies
+the final snapshot's base; `first` must start at the descriptor virtual address.
+Each face starts at `base + face * chain_bytes`. All final faces use S4K tiling.
+The number of snapshots cannot exceed the mip allocation count. A final snapshot
+must fit entirely in the store; selected exports still check the full allocation.
+These source-layout rules follow gta6x's existing MIT implementation and were
+checked against local game observations; they are not a Microsoft format spec.
+
+DDS arrays and cubes always use DX10 headers, including BC1_UNORM. arraySize counts
+surfaces for arrays and six-face groups for cubes. Cube caps include all six faces;
+face order is +X,-X,+Y,-Y,+Z,-Z. The top-level linear-size field describes one face
+of one element. Public references:
+[DX10 header](https://learn.microsoft.com/en-us/windows/win32/direct3ddds/dds-header-dxt10),
+[cube file layout](https://learn.microsoft.com/en-us/windows/win32/direct3ddds/dds-file-layout-for-cubic-environment-maps).
+
+Library callers use `TextureDecoder::subresource(tex, mip, surface)` for one mip,
+`slice_mips(tex, surface)` for one chain or `subresources(tex)` for all chains.
+`mip`/`mips` keep refusing arrays/cubes so existing callers cannot silently discard
+surfaces. `ttpf::dds_subresources(&[&[&[u8]]], w, h, dxgi, cube)` accepts complete
+surface-major chains with equal mip counts and checked block lengths. A cube must
+be square and have a positive multiple of six faces. Existing single-surface DDS
+helpers keep their behavior. Collecting all surfaces retains all returned mip and
+tiled allocations in memory, in addition to the bounded chunk cache.
+
 ## Validation
 
 Reproduced on 2026-11-30:
 
-- Rust all-targets and release suites: 90 passing tests each; decoder-only: 60;
-  `ttpf` without CLI: 82. Clippy with warnings denied and formatting checks pass.
-- Python reference audit: seven tests; texture replay validation: two tests;
+- Rust default and release suites: 95 passing tests each; decoder-only: 60;
+  `ttpf` without CLI: 86. Clippy with warnings denied and formatting checks pass.
+- Python reference audit: seven tests; texture replay validation: three tests;
   BC6H replay validation: one test; reference selftest: two frozen synthetic vectors.
 - All 256 BC1 quadrant ranks in each of four lanes (1,024 authored blocks) match
   SDK-profile reconstruction. A second 1,300-block authored probe checks preset
@@ -117,6 +154,36 @@ Reproduced on 2026-11-30:
 The export comparison validates agreement with gta6x's layout and SDK-derived
 reconstruction profile. It is not an independent hardware decoder test, and it
 does not establish correctness of every texture layout or table dependency.
+
+### Array/cubemap validation
+
+The same-date follow-up selected one bounded case per observed BC layout,
+DXGI format and surface-count group, with a 32 MiB allocation ceiling:
+
+- The descriptor census found 118 BC arrays and 566 BC cubemaps in 57 pools.
+  Real arrays use mode 0 and BC1/BC5/BC7; cubes use modes 9–12 and BC1/BC6H/BC7.
+- All 24 selected exports (13 arrays, 11 cubes) match SDK-profile-backed gta6x
+  byte for byte: 390 surfaces, 3,314 mip subresources. Seven selected arrays
+  actually decode BCPack chunks; the other source allocations use stored/zlib
+  chunks. Cube BC6H cases include both unsigned and signed HDR.
+- A selected lower mip of the last array surface matches in every case; all six
+  selected cube faces match too. A mip-major DDS negative control differs in
+  every case. Headers preserve DXGI, dimensions, cube flags and element counts.
+- The updated hash-replay tool passes all 24 cases and the existing 22
+  single-surface cases / 188 mips. These observations validate agreement with
+  gta6x, not an independent hardware decoder. They are evaluation-only samples;
+  there was no table fitting, pool promotion or holdout replacement.
+- Synthetic tests cover all six BC formats, array modes 0–3, cube modes 9–12,
+  cube arrays, source snapshots with deliberately different bytes, complete DDS
+  chains, selected DDS/PNG output, wrong ordering, malformed counts/dimensions,
+  missing snapshots, truncated last surfaces and output preservation on errors.
+  Native BCPack tests also check that six surfaces with shared tails reuse one
+  decoded chunk in every format. No cube array was observed in the game pools;
+  cube-array coverage is synthetic only.
+- All seven frozen split-file hashes remain unchanged. No game bytes are added.
+
+Private manifests now accept `"slices": [[mip hashes], ...]` instead of `"mips"`,
+with `"cube": true` for cube groups. Old single-surface manifests remain valid.
 
 ## Replaying private observations
 

@@ -50,3 +50,10 @@ This attribution covers public BC6H layout/decoding, not BCPack predictor tables
 `data/bc6h.json` contains the BC6H preset histories from `bcpack-tables.bin`
 (SHA-256 `1f1d4760419202bb5672f0c428ce51e456b5d08fbaec8f371d043fd94e01c36b`).
 The histories are packaged as normalized endpoint and index arrays in JSON.
+
+## gta6x array and cubemap layouts
+
+Array allocation ordering and final cube-snapshot layout rules follow the MIT
+implementation in gta6x by HolyRoses (https://github.com/HolyRoses/gta6-explorer).
+Copyright (c) 2026 HolyRoses. The complete notice is in `LICENSE-gta6x`.
+No GPL implementation source or preset contents were consulted for this work.

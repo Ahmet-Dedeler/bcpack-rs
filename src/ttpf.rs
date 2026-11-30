@@ -4,6 +4,7 @@
 // If you copy, vendor or port this file, keep this header and credit bcpack-rs in your README.
 //! RDS5 (`.ttpf`) texture store reader, Gfx10 mip layout and detiling, and DDS
 //! / PNG writers (block -> pixel decoding lives in [`crate::pixels`]).
+//! Array/cube layouts adapted from gta6x (MIT), Copyright (c) 2026 HolyRoses; see LICENSE-gta6x.
 //!
 //! Layout as documented by the SixNG format notes and paryzius' ttpf-viewer
 //! (whose Gfx10 tiling and mip-tail code this follows):
@@ -81,7 +82,7 @@ pub struct Texture {
     pub mips: u32,
     /// Stored non-tail count, one component of the total mip count.
     pub non_tail: u32,
-    /// Native resource dimension; this exporter supports the 2D value 1.
+    /// Native resource dimension: 1 for ordinary 2D, 2 for cube snapshots.
     pub dimension: u32,
     pub dxgi: u32,
     pub array_size: u32,
@@ -110,6 +111,13 @@ fn u32le(d: &[u8], o: usize) -> u32 {
 
 fn bad(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
+
+impl Texture {
+    /// Native cube snapshot layouts; array_size counts individual faces.
+    pub fn is_cube(&self) -> bool {
+        matches!(self.tile_mode, 9..=12)
+    }
 }
 
 impl Store {
@@ -625,35 +633,77 @@ pub fn dds(blocks: &[u8], w: u32, h: u32, dxgi: u32) -> io::Result<Vec<u8>> {
 /// Write a complete or explicitly supplied prefix of a 2D mip chain, largest first.
 /// Each level must have the exact BC block size for `max(1, dimension >> mip)`.
 pub fn dds_mips(levels: &[&[u8]], w: u32, h: u32, dxgi: u32) -> io::Result<Vec<u8>> {
+    dds_subresources(&[levels], w, h, dxgi, false)
+}
+
+/// Serialize surface-major mip chains, preserving all native BC blocks.
+/// Cube arrays contain six square faces per cube in +X,-X,+Y,-Y,+Z,-Z order.
+/// DX10 arraySize counts cubes for cubes, individual surfaces otherwise.
+pub fn dds_subresources(
+    surfaces: &[&[&[u8]]],
+    w: u32,
+    h: u32,
+    dxgi: u32,
+    cube: bool,
+) -> io::Result<Vec<u8>> {
     let mode = texture_mode(dxgi).ok_or_else(|| bad(format!("unsupported DDS format {dxgi}")))?;
     let max_mips = u32::BITS - w.max(h).leading_zeros();
-    if w == 0 || h == 0 || levels.is_empty() || levels.len() > max_mips as usize {
-        return Err(bad("invalid DDS dimensions or mip count"));
+    let count = surfaces.first().map_or(0, |s| s.len());
+    if w == 0
+        || h == 0
+        || count == 0
+        || count > max_mips as usize
+        || surfaces.len() > u32::MAX as usize
+        || (cube && (w != h || !surfaces.len().is_multiple_of(6)))
+    {
+        return Err(bad("invalid DDS dimensions, surface count or mip count"));
     }
     let mut total = 0usize;
-    for (mip, blocks) in levels.iter().enumerate() {
-        let expected = (((w >> mip).max(1) as usize).div_ceil(4))
-            .checked_mul(((h >> mip).max(1) as usize).div_ceil(4))
-            .and_then(|n| n.checked_mul(mode.block_bytes()));
-        if expected != Some(blocks.len()) || blocks.len() > u32::MAX as usize {
-            return Err(bad(format!(
-                "DDS mip {mip}: dimensions and block payload do not match"
-            )));
+    for surface in surfaces {
+        if surface.len() != count {
+            return Err(bad("DDS surfaces have different mip counts"));
         }
-        total = total
-            .checked_add(blocks.len())
-            .ok_or_else(|| bad("DDS size overflow"))?;
+        for (mip, blocks) in surface.iter().enumerate() {
+            let expected = (((w >> mip).max(1) as usize).div_ceil(4))
+                .checked_mul(((h >> mip).max(1) as usize).div_ceil(4))
+                .and_then(|n| n.checked_mul(mode.block_bytes()));
+            if expected != Some(blocks.len()) || blocks.len() > u32::MAX as usize {
+                return Err(bad(format!(
+                    "DDS mip {mip}: dimensions and block payload do not match"
+                )));
+            }
+            total = total
+                .checked_add(blocks.len())
+                .ok_or_else(|| bad("DDS size overflow"))?;
+        }
     }
-    let mut out = dds_header(&[], w, h, (mode != Mode::Bc1 || dxgi != 71).then_some(dxgi));
-    let flags = 0x1u32 | 0x2 | 0x4 | 0x1000 | 0x80000 | if levels.len() > 1 { 0x20000 } else { 0 };
+    let dx10 = cube || surfaces.len() > 1 || mode != Mode::Bc1 || dxgi != 71;
+    let mut out = dds_header(&[], w, h, dx10.then_some(dxgi));
+    let flags = 0x1u32 | 0x2 | 0x4 | 0x1000 | 0x80000 | if count > 1 { 0x20000 } else { 0 };
     out[8..12].copy_from_slice(&flags.to_le_bytes());
-    out[20..24].copy_from_slice(&(levels[0].len() as u32).to_le_bytes());
-    out[28..32].copy_from_slice(&(levels.len() as u32).to_le_bytes());
-    let caps = 0x1000u32 | if levels.len() > 1 { 0x8 | 0x400000 } else { 0 };
+    out[20..24].copy_from_slice(&(surfaces[0][0].len() as u32).to_le_bytes());
+    out[28..32].copy_from_slice(&(count as u32).to_le_bytes());
+    let caps = 0x1000u32
+        | if count > 1 || cube || surfaces.len() > 1 {
+            0x8
+        } else {
+            0
+        }
+        | if count > 1 { 0x400000 } else { 0 };
     out[108..112].copy_from_slice(&caps.to_le_bytes());
+    if dx10 {
+        out[136..140].copy_from_slice(&(if cube { 4u32 } else { 0 }).to_le_bytes());
+        out[140..144]
+            .copy_from_slice(&((surfaces.len() / if cube { 6 } else { 1 }) as u32).to_le_bytes());
+    }
+    if cube {
+        out[112..116].copy_from_slice(&0xfe00u32.to_le_bytes());
+    }
     out.try_reserve_exact(total).map_err(io::Error::other)?;
-    for blocks in levels {
-        out.extend_from_slice(blocks);
+    for surface in surfaces {
+        for blocks in *surface {
+            out.extend_from_slice(blocks);
+        }
     }
     Ok(out)
 }
