@@ -98,8 +98,15 @@ impl Store {
             return Err(bad("chunk table past end of file"));
         }
         let ent = |i: usize| (u32le(&data, 0x18 + 8 * i), u32le(&data, 0x1C + 8 * i));
-        let mut chunks = Vec::with_capacity(n.saturating_sub(1));
-        for i in 0..n.saturating_sub(1) {
+        // Some stores end with a zero-filled table row after the actual end
+        // sentinel. Do not interpret that padding row as another chunk end.
+        let entry_count = if n > 2 && ent(n - 1) == (0, 0) {
+            n - 1
+        } else {
+            n
+        };
+        let mut chunks = Vec::with_capacity(entry_count.saturating_sub(1));
+        for i in 0..entry_count.saturating_sub(1) {
             let (a, b) = ent(i);
             let (a2, b2) = ent(i + 1);
             let off = ((a & 0x3FF_FFFF) as u64) << 8;
@@ -569,6 +576,12 @@ mod tests {
         assert_eq!(store.chunks[0].file_off, 0x100);
         assert_eq!(store.chunks[0].file_len, 0x200);
         assert_eq!(store.chunks[0].vlen, 0x4000);
+    }
+
+    #[test]
+    fn store_does_not_treat_a_zero_end_as_a_terminator_without_a_sentinel() {
+        let data = synthetic_store((0x100, 0, 0), (0, 0, 0));
+        assert!(Store::from_bytes(data).is_err());
     }
 
     #[test]
