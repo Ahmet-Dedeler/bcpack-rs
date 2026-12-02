@@ -32,6 +32,10 @@ including slice and face selection. Cube arrays have synthetic coverage only.
 No tables were fitted or validation splits changed. See [texture-export validation](docs/findings/texture-export.md)
 and the [initial decoder audit](docs/findings/audit.md). No game data is included.
 
+These byte-exact checks concern native BCn blocks, not identical PNG pixels from
+all decoders. RGBA8 previews use documented rounding conventions; BC4/BC5 SNORM
+is supported. See [pixel precision and independent checks](docs/findings/pixel-validation.md).
+
 High-level `decode` / `decode_chunk` and exports refuse unknown dependencies. Low-level `assemble` remains a diagnostic API: callers must inspect its unknown counts before using the bytes.
 
 ### Historical measurements (not repeated by this audit)

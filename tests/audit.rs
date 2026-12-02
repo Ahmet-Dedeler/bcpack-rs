@@ -197,13 +197,67 @@ mod store {
         d
     }
     #[test]
-    fn header_count_includes_the_non_table_entry() {
-        let mut d = image(0, &vec![0; 4096], 0);
-        // Bytes after the sentinel are deliberately not a chunk table entry.
-        put(&mut d, 0x28, u32::MAX);
+    fn sentinel_only_table_preserves_its_final_chunk() {
+        let mut d = image(0, &vec![42; 4096], 0);
+        put(&mut d, 4, 2); // One start and its end sentinel; no extra row.
+        let st = Store::from_bytes(d).unwrap();
+        assert_eq!(st.chunks.len(), 1);
+        assert_eq!(st.plain_chunk(0).unwrap(), vec![42; 4096]);
+    }
+    #[test]
+    fn nonzero_final_row_is_not_discarded() {
+        for (a, b) in [(u32::MAX, 0), (0, 1), (1, 1)] {
+            let mut d = image(0, &vec![42; 4096], 0);
+            put(&mut d, 0x28, a);
+            put(&mut d, 0x2c, b);
+            assert!(Store::from_bytes(d).is_err());
+        }
+    }
+    #[test]
+    fn exactly_zero_final_row_is_optional() {
+        let d = image(0, &vec![0; 4096], 0);
         let st = Store::from_bytes(d).unwrap();
         assert_eq!(st.chunks.len(), 1);
         assert_eq!(st.plain_chunk(0).unwrap().len(), 4096);
+    }
+    #[test]
+    fn missing_or_repeated_end_markers_refuse() {
+        for count in [0, 1, 4] {
+            let mut d = image(0, &vec![0; 4096], 0);
+            put(&mut d, 4, count);
+            assert!(Store::from_bytes(d).is_err(), "count {count}");
+        }
+        let mut d = image(0, &vec![0; 4096], 0);
+        put(&mut d, 4, 2);
+        put(&mut d, 0x20, 0);
+        put(&mut d, 0x24, 0);
+        assert!(Store::from_bytes(d).is_err());
+    }
+    #[test]
+    fn etpf_boundary_excludes_the_index_from_table_rows() {
+        // 29 table rows end exactly at 0x100: 28 starts and one sentinel.
+        // Header count 30 includes one non-table slot at the ETPF boundary.
+        let mut d = vec![42; 0x200 + 28 * 4096];
+        d[..0x200].fill(0);
+        d[..4].copy_from_slice(b"RDS5");
+        put(&mut d, 4, 30);
+        put(&mut d, 8, 28 * 4096);
+        put(&mut d, 16, 1);
+        for i in 0..=28u32 {
+            put(
+                &mut d,
+                0x18 + i as usize * 8,
+                ((0x200 + i * 4096) / 256) | ((i & 3) << 30),
+            );
+            put(&mut d, 0x1c + i as usize * 8, i >> 2);
+        }
+        d[0x100..0x104].copy_from_slice(b"ETPF");
+        let st = Store::from_bytes(d.clone()).unwrap();
+        assert_eq!(st.chunks.len(), 28);
+        assert_eq!(st.plain_chunk(27).unwrap(), vec![42; 4096]);
+        assert!(st.textures().unwrap().is_empty());
+        put(&mut d, 4, 31); // More than one declared row overlaps the index.
+        assert!(Store::from_bytes(d).is_err());
     }
     #[test]
     fn invalid_chunk_extents_and_padding_refuse() {

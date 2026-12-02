@@ -9,8 +9,10 @@
 //! Layout as documented by the SixNG format notes and paryzius' ttpf-viewer
 //! (whose Gfx10 tiling and mip-tail code this follows):
 //!
-//! * header: `RDS5`, u32 entry count n, u32 virtual size low, u32 (bits 0-7 =
-//!   virtual size high), u32 ETPF offset / 256; chunk table of n - 1 u64 entries at 0x18 (n - 2 chunks and a sentinel);
+//! * header: `RDS5`, u32 entry count n, u32 virtual size low, u32 (bits 0-23 =
+//!   virtual size high), u32 ETPF offset / 256; up to n u64 rows at 0x18.
+//!   The count can include one slot occupied by the following ETPF index.
+//!   Pair starts through the end sentinel, excluding one optional all-zero final row;
 //! * entry i = (u32 a, u32 b): chunk i starts at file offset `(a & 0x3FFFFFF) << 8`,
 //!   codec `(a >> 24) & 0x3C`, virtual offset `((a >> 30) | (b & 0xFFFFF) << 2) << 12`,
 //!   `b >> 20` trailing zero pad bytes; it runs to entry i + 1 in both spaces;
@@ -175,20 +177,40 @@ impl Store {
         if &header[..4] != b"RDS5" {
             return Err(bad("not an RDS5 store"));
         }
-        let n = (u32le(&header, 4) as usize)
-            .checked_sub(1)
-            .filter(|&n| n >= 1)
-            .ok_or_else(|| bad("chunk table has no sentinel"))?;
+        let n = u32le(&header, 4) as usize;
+        if n < 2 {
+            return Err(bad("chunk table has no chunk and end sentinel"));
+        }
         let vsize = u32le(&header, 8) as u64 | ((u32le(&header, 12) as u64 & 0xFF_FFFF) << 32);
         let etpf_off = (u32le(&header, 16) as u64) << 8;
-        let tbl_len = n
+        let mut tbl_len = n
             .checked_mul(8)
             .ok_or_else(|| bad("chunk table size overflow"))?;
-        let tbl_end = 0x18u64
+        let mut tbl_end = 0x18u64
             .checked_add(tbl_len as u64)
             .ok_or_else(|| bad("chunk table size overflow"))?;
+        // The ETPF offset bounds the table. At an exact alignment boundary,
+        // one header-count slot belongs to the index, not to the chunk table.
+        // Never read its magic as an entry or ignore arbitrary in-table words.
+        let n = if etpf_off != 0 && tbl_end > etpf_off {
+            if n < 3 || tbl_end - 8 != etpf_off {
+                return Err(bad("chunk table overlaps ETPF index"));
+            }
+            tbl_len -= 8;
+            tbl_end = etpf_off;
+            n - 1
+        } else {
+            n
+        };
         let table = store.read_range(0x18, tbl_len)?;
         let ent = |i: usize| (u32le(&table, 8 * i), u32le(&table, 8 * i + 4));
+        // Some stores count an extra zero row after the actual end sentinel.
+        // Others end at the sentinel itself: never discard that final interval.
+        let n = if n >= 3 && ent(n - 1) == (0, 0) {
+            n - 1
+        } else {
+            n
+        };
         let mut chunks = Vec::new();
         chunks.try_reserve_exact(n - 1).map_err(io::Error::other)?;
         for i in 0..n - 1 {

@@ -748,3 +748,57 @@ fn cli_exports_png_and_dds_for_every_format_and_scans_all_formats() {
     }
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn bc1_preview_expansion_and_interpolation_convention() {
+    // Pin integer preview values separately from float-based decoder snapshots.
+    for (five_bits, byte) in [(3, 24), (7, 57), (24, 198), (28, 231)] {
+        let c = (five_bits << 11) | five_bits;
+        assert_eq!(pixels::bc1_palette(c, 0)[0], [byte, 0, byte, 255]);
+    }
+    assert_eq!(
+        pixels::bc1_palette(3, 1),
+        [
+            [0, 0, 24, 255],
+            [0, 0, 8, 255],
+            [0, 0, 19, 255],
+            [0, 0, 13, 255],
+        ]
+    );
+    assert_eq!(pixels::bc1_palette(1, 3)[3], [0, 0, 0, 0]);
+    assert_eq!(pixels::bc1_palette_opaque(1, 3)[3][3], 255);
+}
+
+#[test]
+fn snorm_preview_keeps_fractional_interpolants_until_display_quantization() {
+    // Exact rational interpolation, then [-1,1] -> [0,255], nearest/half-up.
+    for (a, b, expected) in [
+        (-126i8, -127i8, [1, 0, 1, 1, 1, 0, 0, 0]),
+        (1, 0, [129, 128, 128, 128, 128, 128, 128, 128]),
+        (-1, 1, [126, 129, 127, 127, 128, 128, 0, 255]),
+        (127, -128, [255, 0, 219, 182, 146, 109, 73, 36]),
+    ] {
+        let block = bc4_block(a as u8, b as u8, CODES);
+        let gray = pixels::bc4_to_rgba(&block, 1, 1, 4, 4, true).unwrap();
+        let pair = [block.as_slice(), block.as_slice()].concat();
+        let rg = pixels::bc5_to_rgba(&pair, 1, 1, 4, 4, true).unwrap();
+        for (pixel, code) in CODES.into_iter().enumerate() {
+            let v = expected[code as usize];
+            assert_eq!(&gray[pixel * 4..pixel * 4 + 4], &[v, v, v, 255]);
+            assert_eq!(&rg[pixel * 4..pixel * 4 + 4], &[v, v, 0, 255]);
+        }
+    }
+}
+
+#[test]
+fn snorm_minimum_endpoint_comparison_policy_is_deterministic() {
+    // RGTC permits implementation-dependent comparison for (-127,-128).
+    // This preview clamps both endpoints before selecting the palette branch.
+    for (a, b) in [(0x81, 0x80), (0x80, 0x81), (0x80, 0x80)] {
+        let got = pixels::bc4_to_rgba(&bc4_block(a, b, CODES), 1, 1, 4, 4, true).unwrap();
+        for (pixel, code) in CODES.into_iter().enumerate() {
+            let v = if code == 7 { 255 } else { 0 };
+            assert_eq!(&got[pixel * 4..pixel * 4 + 4], &[v, v, v, 255]);
+        }
+    }
+}

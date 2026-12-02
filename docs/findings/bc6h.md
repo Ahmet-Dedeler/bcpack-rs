@@ -145,3 +145,11 @@ fitting or modifying tables; nonmatches and refusals return a failure status.
 python3 tools/retail/bc6h_check.py --bcpack target/release/bcpack \
   --manifest /path/to/private-cases.json
 ```
+
+## Independent pixel check, 2026-12-02
+
+Both unsigned and signed RGB half-float output matched Microsoft's DirectXTex
+CPU decoder on 10,240 synthetic blocks each, including every five-bit prefix.
+This checks public BC6H block-to-pixel arithmetic independently of the
+BCPack tables and entropy layer. See [pixel precision and validation](pixel-validation.md)
+for the pinned reference, generation method, display conventions and limits.

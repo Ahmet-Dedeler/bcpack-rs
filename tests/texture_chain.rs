@@ -925,3 +925,27 @@ fn prepared_selections_keep_complete_extent_and_match_chain_decoding() {
         .prepare(tex)
         .is_err());
 }
+
+#[test]
+fn table_termination_profiles_keep_every_chunk_for_both_sources() {
+    for extra_zero in [false, true] {
+        let mut bytes = image(
+            &[(0, 4096, vec![19; 4096]), (0, 4096, vec![73; 4096])],
+            4,
+            4,
+            1,
+            71,
+        );
+        put(&mut bytes, 4, if extra_zero { 4 } else { 3 });
+        let temp = Temp::new(&bytes);
+        for store in [
+            Store::from_bytes(bytes).unwrap(),
+            Store::open(&temp.0).unwrap(),
+        ] {
+            assert_eq!(store.chunks.len(), 2);
+            assert_eq!(store.plain_chunk(0).unwrap(), vec![19; 4096]);
+            assert_eq!(store.plain_chunk(1).unwrap(), vec![73; 4096]);
+            assert_eq!(store.chunks[1].vstart + store.chunks[1].vlen, store.vsize);
+        }
+    }
+}

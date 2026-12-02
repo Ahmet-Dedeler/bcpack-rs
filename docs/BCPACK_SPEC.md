@@ -31,10 +31,21 @@ A texture pool is an `RDS5` store. A chunk is a range of the store's virtual (un
 | Field | Meaning |
 |---|---|
 | `0x00` | `RDS5` |
-| `0x04` u32 | n, chunk count + 2 (one extra header count and a table end marker) |
+| `0x04` u32 | n, counted table slots; see the termination rules below |
 | `0x08` u32, `0x0C` bits 0-23 | virtual size |
 | `0x10` u32 | ETPF texture index offset / 256 |
-| `0x18` | n - 1 entries of (u32 a, u32 b), describing n - 2 chunks and a sentinel |
+| `0x18` | up to n entries of (u32 a, u32 b), bounded by the ETPF index |
+
+Read the declared slots without crossing the ETPF offset. If the index begins
+exactly at the final counted slot, that slot is outside the table; a larger
+index overlap is rejected. Otherwise all n slots belong to the table. Exclude
+at most one complete trailing `(0, 0)` row, and only when at least three rows
+are present. The remaining rows contain chunk starts followed by an end
+sentinel; pair each start with its successor. Thus sentinel-only tables retain
+n - 1 chunks, while tables with the extra zero row retain n - 2. Nonzero final
+rows are never discarded merely because they are last. Physical/virtual ranges
+and padding are checked for every retained interval. These supported framing
+profiles supersede the earlier unconditional count-minus-one interpretation.
 
 Entry i describes chunk i, which runs to entry i + 1 in both address spaces:
 
@@ -294,3 +305,17 @@ tone-mapped preview, not a lossless HDR representation.
 
 See [texture export](findings/texture-export.md) for APIs, cache limits, replay
 tooling and current layout restrictions.
+
+### Pixel-preview precision
+
+BCPack reconstruction returns native compressed blocks; its exact block hashes
+are separate from pixel-preview rounding. BC1/BC3 expand RGB565 by bit replication
+and round four-colour thirds to nearest; three-colour midpoints truncate.
+BC4 UNORM and BC3 alpha truncate interpolants. BC4/BC5 SNORM normalize both
+minimum encodings to -1, clamp before selecting the palette branch, retain
+fractional interpolation, then map [-1,1] to RGBA8 nearest/half-up. The RGTC
+(-127,-128) comparison is implementation-dependent; this preview deliberately
+selects the clamped/equal branch. BC7 follows its integer interpolation rules;
+BC6H also offers exact RGB half-float bits before display tone mapping.
+These are deterministic preview conventions, not a promise of matching every
+software decoder or GPU sampler. See [pixel validation](findings/pixel-validation.md).

@@ -3,6 +3,11 @@
 This records the original audit. BC6H reconstruction was subsequently added; see
 [BC6H implementation and validation](bc6h.md) for current support.
 
+The original RDS5 count-minus-one rule below was subsequently replaced with
+bounded handling of sentinel-only tables, optional zero rows and the ETPF index
+boundary. See [the follow-up review](pr15-review.md#human-feedback-2026-12-02).
+The original measurements remain historical.
+
 This audit changes decoding and validation, without importing external decoder code, game assets or SDK table constants. Existing research splits and historical synthetic vectors are unchanged.
 
 ## Corrected behavior

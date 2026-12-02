@@ -158,3 +158,85 @@ inputs remains accurate. README wording now separates the frozen hashes from the
   with the recorded SDK-profile-backed gta6x observations, not hardware coverage.
 - All seven frozen split-file hashes are unchanged. No table values, fitted
   observations or game bytes are added, and no GPL implementation was consulted.
+
+
+## Human feedback, 2026-12-02
+
+### RDS5 final interval: reproduced and corrected
+
+[Review](https://github.com/Ahmet-Dedeler/bcpack-rs/pull/15#pullrequestreview-6142647041).
+The unconditional `header_count - 1` dropped the final interval in a true
+sentinel-only table. A two-row authored store returned zero chunks instead of
+one. A second negative control showed that a nonzero final row was silently
+ignored. Both new assertions failed before the correction.
+
+The reader now retains the final sentinel and excludes at most one exactly-zero
+trailing row. It also preserves the existing ETPF boundary profile: when the
+index occupies the final counted slot, that slot is not a table row. A naive
+zero-row-only change rejected an existing store during compatibility checking;
+that intermediate behavior was not retained. The same framing was independently
+established from a pre-existing discovery pool's header and index magic, then
+covered by an authored alignment-boundary fixture. Earlier or larger overlap is
+rejected. In-table nonzero rows are never discarded simply because they are last.
+
+Tests cover one/multiple chunks, both table terminations, memory and seek
+readers, missing/repeated markers, partial-zero rows and index overlap. The old
+fixture allowing arbitrary data after a supposed sentinel is replaced by
+explicit framing tests. Checked physical/virtual extents and padding remain in
+force for every retained interval.
+
+The final census opens all 57 caller-local stores, retaining 1,026,833 chunks
+and matching the existing reader's chunk counts and virtual end positions.
+54 stores have an extra zero row; three end at the declared ETPF boundary.
+True sentinel-only count semantics have authored coverage, rather than a claim
+of a third real-data profile in this package. This is a compatibility census,
+not new independent holdout accuracy or additional table-fitting evidence.
+Frozen roles remain unchanged; only discovery headers were used to investigate
+the boundary rule.
+
+### BC6H pixel comparison: independently expanded
+
+[Report](https://github.com/Ahmet-Dedeler/bcpack-rs/pull/15#issuecomment-7338014952).
+Built Microsoft's MIT DirectXTex and compared native BC6H to its CPU decoder:
+10,240 unsigned and 10,240 signed synthetic blocks, with random data and all
+five-bit prefixes, match every RGB half bit exactly. This independently covers
+signed BC6H as well; it does not verify BCPack entropy, tables or their provenance.
+No BC6H arithmetic or preset change was necessary.
+
+### Preview rounding and SNORM: clarified, not replaced
+
+[Report](https://github.com/Ahmet-Dedeler/bcpack-rs/pull/15#issuecomment-7338231408).
+The reported BC1/BC3 one-byte software differences are reproducible, and the
+existing bit-replicated RGB565 preview convention is retained. BC4/BC5 UNORM
+also differ from float-based DirectXTex previews by at most one in the tested
+random sample; BC7 matches exactly. The README now distinguishes native-block
+hashes from pixel output, and the module/spec state the actual rounding rules
+without claiming identical behavior from every reference decoder or GPU.
+
+The report excludes SNORM; it does not establish a signed-decoding defect.
+BC4/BC5 SNORM was already implemented. An exhaustive check of all 65,536 BC4
+endpoint pairs / eight codes agrees with an independent exact rational reference
+for both signednesses and with gta6x's palette logic. The latter is consistency,
+not an independent implementation. Fractional interpolation and the permitted
+(-127,-128) comparison policy are pinned by authored BC4/BC5 regressions.
+The DirectXTex comparison documents its ordinary one-byte rounding differences
+and the exceptional endpoint pair separately. No pixel arithmetic changed.
+
+Full methods, counts and limits are in [pixel validation](pixel-validation.md).
+The external reports' exact corpora, Windows texconv build and hardware results
+were not reproduced, so their measurements are not added to the README as our
+own checks.
+
+### Final validation
+
+- Default and release Rust suites: 106 tests each. Decoder-only: 63; TTPF without
+  CLI: 97. Strict all-target/all-feature Clippy and formatting checks pass.
+- Python audit: eight tests; DDS checker: three; BC6H checker: one; reference
+  selftest: both historical synthetic vectors pass.
+- All 392 frozen chunk hashes still match with bundled tables: BC1 3, BC3 3,
+  BC4 77, BC5 13, BC6H 268, BC7 28.
+- Existing full-chain exports match recorded hashes for 22 single-surface
+  textures / 188 mips and 24 arrays/cubes / 3,314 mip subresources.
+- All seven frozen split-file hashes are unchanged. No table edits, game data,
+  GPL source or decoder-precision substitutions were introduced. No commit,
+  push or PR comment was made during this audit.
