@@ -111,7 +111,8 @@ fn bc7_mode6_by_hand() {
     t.control[bc7::control_code(20, 0)] = Some(c6);
     let n = 2;
     let mut l = lanes(16, 2 * n);
-    let mut set = |lane: usize, i: usize, half: usize, v: u16| l.symbols[lane * 2 * n + 2 * i + half] = v;
+    let mut set =
+        |lane: usize, i: usize, half: usize, v: u16| l.symbols[lane * 2 * n + 2 * i + half] = v;
     for i in 0..n {
         set(15, i, 0, 20);
     }
@@ -292,7 +293,7 @@ fn synthetic_streams_round_trip() {
 #[cfg(feature = "ttpf")]
 #[test]
 fn compressed_mip_tail_to_dx10_dds() {
-    use bcpack::ttpf::{self, Chunk, Store, Texture};
+    use bcpack::ttpf::{self, Store, Texture};
     let window = bcpack::bc1::Window::default_table();
     let quads = bcpack::bc1::QuadTable::default_table();
     for (mode, dxgi) in [
@@ -308,22 +309,27 @@ fn compressed_mip_tail_to_dx10_dds() {
             let raw = bcpack::decode_chunk(mode, &stream, tile / stride, &window, &quads)
                 .unwrap()
                 .blocks;
-            let chunk = Chunk {
-                index: 0,
-                file_off: 0,
-                file_len: stream.len() as u64,
-                pad: 0,
-                vstart: 0,
-                vlen: tile as u64,
-                codec: mode.codec(),
-            };
-            let store = Store {
-                data: stream,
-                vsize: tile as u64,
-                chunks: vec![chunk],
-                etpf_off: 0,
-            };
+            let packed = stream.len().div_ceil(256) * 256;
+            let mut data = vec![0u8; 256 + packed];
+            for (at, v) in [
+                (0, u32::from_le_bytes(*b"RDS5")),
+                (4, 3),
+                (8, tile as u32),
+                (0x18, 1 | ((mode.codec() as u32) << 24)),
+                (0x1c, ((packed - stream.len()) as u32) << 20),
+                (
+                    0x20,
+                    ((256 + packed) / 256) as u32 | (((tile / 4096) as u32 & 3) << 30),
+                ),
+                (0x24, (tile / 16384) as u32),
+            ] {
+                data[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            data[256..256 + stream.len()].copy_from_slice(&stream);
+            let store = Store::from_bytes(data).unwrap();
             let tex = Texture {
+                dimension: 1,
+                non_tail: 0,
                 index: 0,
                 hash: 0,
                 width: 5,

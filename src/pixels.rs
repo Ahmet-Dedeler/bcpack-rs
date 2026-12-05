@@ -10,16 +10,21 @@
 //!   always uses the 4-colour mode.
 //! * BC4 / BC5: one or two BC4 half-blocks (8-value palette when `e0 > e1`,
 //!   otherwise four interpolants and two fixed limits alongside the endpoints).
-//!   SNORM variants interpret -128 as -127 and map [-1, 1] to [0, 255].
+//!   SNORM variants clamp -128 to -127 before comparison, interpolate without
+//!   intermediate integer rounding, then map [-1, 1] to [0, 255] nearest/half-up.
+//! * BC6H: unsigned/signed half-float decoding and tone-mapped HDR previews.
 //! * BC7: full decode - partition tables, per-mode endpoint precision with
 //!   p-bits, bit-replicated endpoint expansion, the 2/3/4-bit index weight
 //!   tables, rotation, and the dual index sets of modes 4 and 5.
 //!
-//! Interpolation uses the spec's integer formulas (`(a*(64-w) + b*w + 32) >> 6`
-//! for BC7, `((8-i)*e0 + (i-1)*e1) / 7` and `((6-i)*e0 + (i-1)*e1) / 5` for
-//! BC4 UNORM/BC3 alpha, the 8-bit thirds/halves for BC1), which is what the common
-//! reference decoders' default paths compute.
+//! Preview conventions are explicit: BC1/BC3 replicate RGB565 endpoint bits,
+//! round four-colour thirds to nearest, and truncate the three-colour midpoint.
+//! BC4 UNORM/BC3 alpha truncate interpolants; BC7 uses its specified integer
+//! weights and rounding. Float-based decoders can differ by one display byte.
+//! These RGBA8 previews are not a claim of bit-exact GPU sampling. Native BCn
+//! blocks and their DDS DXGI declarations are preserved independently.
 
+pub use crate::bc6h_pixels::decode_half as bc6h_block_half;
 use crate::bc7;
 use crate::format::Mode;
 use std::io::{self, ErrorKind};
@@ -136,6 +141,8 @@ fn bc1_block_rgba(b: &[u8], px: &mut [[u8; 4]; 16]) {
 
 /// The 8-entry palette of one BC4 half-block. `signed` selects SNORM semantics.
 fn alpha_palette(e0: i32, e1: i32, signed: bool) -> [u8; 8] {
+    // RGTC leaves the (-127, -128) comparison implementation-dependent.
+    // Use the normalized/equal-endpoint branch consistently, as gta6x does.
     let (e0, e1) = (e0.max(-127), e1.max(-127));
     let quantize = |num: i32, denom: i32| {
         if signed {
@@ -475,9 +482,25 @@ pub fn bc7_to_rgba(blocks: &[u8], bw: usize, bh: usize, w: usize, h: usize) -> i
     })
 }
 
+/// Decode BC6H blocks to an approximate 8-bit RGBA HDR preview.
+/// `signed` selects SF16; native half-float values are available from [`bc6h_block_half`].
+pub fn bc6h_to_rgba(
+    blocks: &[u8],
+    bw: usize,
+    bh: usize,
+    w: usize,
+    h: usize,
+    signed: bool,
+) -> io::Result<Vec<u8>> {
+    expand(blocks, bw, bh, w, h, 16, |block, pixels| {
+        crate::bc6h_pixels::block_rgba(block, pixels, signed)
+    })
+}
+
 /// Row-major blocks of `mode` (bw x bh blocks, cropped to w x h pixels) -> RGBA8.
-/// `signed` selects the SNORM interpretation of BC4/BC5. Returns an error for
-/// BC6H, invalid geometry, short input or allocation failure.
+/// `signed` selects BC4/BC5 SNORM or BC6H SF16. BC6H previews use Reinhard
+/// tone mapping and a 1/2.2 display transfer; DDS retains the native HDR blocks.
+/// Returns an error for invalid geometry, short input or allocation failure.
 pub fn blocks_to_rgba(
     mode: Mode,
     signed: bool,
@@ -493,10 +516,7 @@ pub fn blocks_to_rgba(
         Mode::Bc4 => bc4_to_rgba(blocks, bw, bh, w, h, signed),
         Mode::Bc5 => bc5_to_rgba(blocks, bw, bh, w, h, signed),
         Mode::Bc7 => bc7_to_rgba(blocks, bw, bh, w, h),
-        Mode::Bc6h => Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            "BC6H pixel decoding is unsupported",
-        )),
+        Mode::Bc6h => bc6h_to_rgba(blocks, bw, bh, w, h, signed),
     }
 }
 
@@ -510,6 +530,8 @@ pub fn mode_from_dxgi(dxgi: u32) -> Option<(Mode, bool)> {
         81 => (Mode::Bc4, true),
         82..=83 => (Mode::Bc5, false),
         84 => (Mode::Bc5, true),
+        94..=95 => (Mode::Bc6h, false),
+        96 => (Mode::Bc6h, true),
         97..=99 => (Mode::Bc7, false),
         _ => return None,
     })
@@ -569,7 +591,8 @@ mod tests {
         assert_eq!(mode_from_dxgi(83), Some((Mode::Bc5, false)));
         assert_eq!(mode_from_dxgi(84), Some((Mode::Bc5, true)));
         assert_eq!(mode_from_dxgi(99), Some((Mode::Bc7, false)));
-        assert_eq!(mode_from_dxgi(95), None); // BC6H
+        assert_eq!(mode_from_dxgi(95), Some((Mode::Bc6h, false)));
+        assert_eq!(mode_from_dxgi(96), Some((Mode::Bc6h, true)));
         assert_eq!(mode_from_dxgi(28), None); // RGBA8
     }
 }

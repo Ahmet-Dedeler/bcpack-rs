@@ -4,7 +4,7 @@
 // If you copy, vendor or port this file, keep this header and credit bcpack-rs in your README.
 //! `bcpack` command line tool.
 
-use bcpack::{bc1, decode_chunk, format::Mode, rans, ttpf};
+use bcpack::{bc1, bc6h, decode_chunk_with_bc6h_tables, format::Mode, rans, ttpf};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -14,20 +14,22 @@ use std::time::Instant;
 const USAGE: &str = "bcpack: decoder for Xbox Series BCPack texture streams
 
 Usage:
-  bcpack decode-{bc1|bc3|bc4|bc5|bc7} <chunk.bin> <blocks> <out.blocks>
+  bcpack decode-{bc1|bc3|bc4|bc5|bc6h|bc7} <chunk.bin> <blocks> <out.blocks>
       Decode one BCPack chunk (trailing zero padding allowed) to BC blocks
       in stream order (= stored Gfx10 tile order).
   bcpack symbols [--format FORMAT] <chunk.bin> <blocks>
       Print the decoded lane symbol streams, one line per lane.
-  bcpack ttpf-export <store.ttpf> <texture_index> <out.dds|out.png>
-      Decode and detile mip 0 to DDS or PNG (BC1, BC3, BC4, BC5, BC7).
+  bcpack ttpf-export [--mip N] [--slice N | --cube N] [--face FACE] <store.ttpf> <texture_index> <out.dds|out.png>
+      DDS: all surfaces/mips; PNG: surface 0/mip 0. --slice selects a flat surface.
+      --cube selects a cube; --face px|nx|py|ny|pz|nz selects a face (cube 0 by default).
   bcpack scan [--jobs N] [--every K] [--max-blocks N] [--emit DIR] <store.ttpf>...
       Sample every K-th chunk within each supported format and report convergence and speed.
   bcpack bench [--format FORMAT] <chunk.bin> <blocks> [seconds]
       Single-thread decode speed on one chunk.
-  FORMAT is bc1 (default), bc3, bc4, bc5 or bc7.
+  FORMAT is bc1 (default), bc3, bc4, bc5, bc6h or bc7.
 
-BC1 table options:
+Table options:
+  --bc6h-tables <file.json>  BC6H override (default: bundled; or BCPACK_BC6H_TABLES)
   --window <file.json>   preset endpoint window (default: built-in data/bc1_window.json)
   --quads <file.json>    index codebook (default: built-in data/bc1_quad_table.json)
 ";
@@ -42,10 +44,16 @@ struct Opts {
     format: Mode,
     window: bc1::Window,
     quads: bc1::QuadTable,
+    bc6h_path: Option<PathBuf>,
+    bc6h_tables: std::sync::OnceLock<bc6h::Tables>,
     jobs: usize,
     every: usize,
     max_blocks: usize,
     emit: Option<PathBuf>,
+    mip: Option<u32>,
+    slice: Option<u32>,
+    cube: Option<u32>,
+    face: Option<u32>,
 }
 
 fn parse(command: &str, args: &[String]) -> Opts {
@@ -54,11 +62,18 @@ fn parse(command: &str, args: &[String]) -> Opts {
         format: Mode::Bc1,
         window: bc1::Window::default_table(),
         quads: bc1::QuadTable::default_table(),
+        bc6h_path: None,
+        bc6h_tables: std::sync::OnceLock::new(),
         jobs: 6,
         every: 1,
         max_blocks: usize::MAX,
         emit: None,
+        mip: None,
+        slice: None,
+        cube: None,
+        face: None,
     };
+    let mut bc6h_path = std::env::var_os("BCPACK_BC6H_TABLES").map(PathBuf::from);
     let mut i = 0;
     let val = |i: usize| {
         args.get(i + 1)
@@ -67,11 +82,54 @@ fn parse(command: &str, args: &[String]) -> Opts {
     };
     while i < args.len() {
         match args[i].as_str() {
+            "--" => {
+                o.pos.extend_from_slice(&args[i + 1..]);
+                break;
+            }
             "--format" => {
                 if !matches!(command, "symbols" | "bench") {
                     die("--format applies to symbols and bench");
                 }
-                o.format = supported_mode(&val(i));
+                o.format = if command == "symbols" {
+                    Mode::from_name(&val(i)).unwrap_or_else(|| die("unknown symbol format"))
+                } else {
+                    supported_mode(&val(i))
+                };
+                i += 2;
+            }
+            "--mip" => {
+                if command != "ttpf-export" {
+                    die("--mip applies to ttpf-export");
+                }
+                o.mip = Some(val(i).parse().unwrap_or_else(|_| die("bad --mip")));
+                i += 2;
+            }
+            "--slice" | "--cube" | "--face" => {
+                if command != "ttpf-export" {
+                    die("surface selectors apply to ttpf-export");
+                }
+                let value = val(i);
+                match args[i].as_str() {
+                    "--slice" => {
+                        o.slice = Some(value.parse().unwrap_or_else(|_| die("bad --slice")))
+                    }
+                    "--cube" => o.cube = Some(value.parse().unwrap_or_else(|_| die("bad --cube"))),
+                    _ => {
+                        o.face = Some(match value.to_ascii_lowercase().as_str() {
+                            "px" | "+x" => 0,
+                            "nx" | "-x" => 1,
+                            "py" | "+y" => 2,
+                            "ny" | "-y" => 3,
+                            "pz" | "+z" => 4,
+                            "nz" | "-z" => 5,
+                            _ => die("face must be px, nx, py, ny, pz or nz"),
+                        })
+                    }
+                }
+                i += 2;
+            }
+            "--bc6h-tables" => {
+                bc6h_path = Some(PathBuf::from(val(i)));
                 i += 2;
             }
             "--window" => {
@@ -91,8 +149,10 @@ fn parse(command: &str, args: &[String]) -> Opts {
             "--every" => {
                 o.every = val(i)
                     .parse::<usize>()
-                    .unwrap_or_else(|_| die("bad --every"))
-                    .max(1);
+                    .unwrap_or_else(|_| die("bad --every"));
+                if o.every == 0 {
+                    die("--every must be positive");
+                }
                 i += 2;
             }
             "--max-blocks" => {
@@ -103,13 +163,37 @@ fn parse(command: &str, args: &[String]) -> Opts {
                 o.emit = Some(PathBuf::from(val(i)));
                 i += 2;
             }
+            value if value.starts_with('-') => die(format!("unknown option {value}")),
             _ => {
                 o.pos.push(args[i].clone());
                 i += 1;
             }
         }
     }
+    o.bc6h_path = bc6h_path;
     o
+}
+
+impl Opts {
+    /// Resolve overrides only when the operation actually reconstructs BC6H.
+    fn bc6h_tables_for(&self, mode: Mode) -> Option<&bc6h::Tables> {
+        if mode != Mode::Bc6h {
+            return None;
+        }
+        let path = self.bc6h_path.as_ref()?;
+        Some(self.bc6h_tables.get_or_init(|| {
+            use std::io::Read;
+            let file = std::fs::File::open(path).unwrap_or_else(|e| die(e));
+            let mut text = String::new();
+            file.take(1024 * 1024 + 1)
+                .read_to_string(&mut text)
+                .unwrap_or_else(|e| die(e));
+            if text.len() > 1024 * 1024 {
+                die("BC6H table file exceeds size limit");
+            }
+            bc6h::Tables::from_json(&text).unwrap_or_else(|e| die(e))
+        }))
+    }
 }
 
 fn read(path: &str) -> Vec<u8> {
@@ -117,9 +201,7 @@ fn read(path: &str) -> Vec<u8> {
 }
 
 fn supported_mode(name: &str) -> Mode {
-    Mode::from_name(name)
-        .filter(|m| *m != Mode::Bc6h)
-        .unwrap_or_else(|| die(format!("unsupported block format {name}")))
+    Mode::from_name(name).unwrap_or_else(|| die(format!("unsupported block format {name}")))
 }
 
 fn main() {
@@ -157,7 +239,15 @@ fn cmd_decode(o: &Opts, mode: Mode) {
         ),
     };
     let data = read(&o.pos[0]);
-    let r = decode_chunk(mode, &data, blocks, &o.window, &o.quads).unwrap_or_else(|e| die(e));
+    let r = decode_chunk_with_bc6h_tables(
+        mode,
+        &data,
+        blocks,
+        &o.window,
+        &o.quads,
+        o.bc6h_tables_for(mode),
+    )
+    .unwrap_or_else(|e| die(e));
     std::fs::write(out, &r.blocks).unwrap_or_else(|e| die(e));
     eprintln!(
         "decoded {blocks} blocks; {} references before block 0, {} blocks depend on unfitted table entries",
@@ -205,7 +295,49 @@ fn cmd_export(o: &Opts) {
     let png = out.to_ascii_lowercase().ends_with(".png");
     let (mode, signed) = bcpack::pixels::mode_from_dxgi(tex.dxgi)
         .unwrap_or_else(|| die(format!("unsupported DXGI format {}", tex.dxgi)));
-    let m = bcpack::texture_mip0(&store, tex, &o.window, &o.quads).unwrap_or_else(|e| die(e));
+    if !png && !out.to_ascii_lowercase().ends_with(".dds") {
+        die("output must end in .dds or .png");
+    }
+    let mut decoder = bcpack::TextureDecoder::new(&store, &o.window, &o.quads)
+        .with_bc6h_tables(o.bc6h_tables_for(mode));
+    if o.slice.is_some() && (o.cube.is_some() || o.face.is_some()) {
+        die("--slice conflicts with --cube and --face");
+    }
+    if (o.cube.is_some() || o.face.is_some()) && !tex.is_cube() {
+        die("--cube and --face require a cubemap");
+    }
+    let (start, end) = if let Some(slice) = o.slice {
+        if slice >= tex.array_size {
+            die("slice index out of range");
+        }
+        (slice, slice + 1)
+    } else if tex.is_cube() && (o.cube.is_some() || o.face.is_some()) {
+        let cube = o.cube.unwrap_or(0);
+        if cube >= tex.array_size / 6 {
+            die("cube index out of range");
+        }
+        let start = cube * 6 + o.face.unwrap_or(0);
+        (start, start + if o.face.is_some() || png { 1 } else { 6 })
+    } else {
+        (0, if png { 1 } else { tex.array_size })
+    };
+    if tex.array_size == 0 || tex.array_size > 2048 {
+        die("invalid surface count");
+    }
+    let mut prepared = decoder.prepare(tex).unwrap_or_else(|e| die(e));
+    let mut surfaces = Vec::new();
+    for slice in start..end {
+        let levels = if png || o.mip.is_some() {
+            vec![prepared
+                .subresource(o.mip.unwrap_or(0), slice)
+                .unwrap_or_else(|e| die(e))]
+        } else {
+            prepared.slice_mips(slice).unwrap_or_else(|e| die(e))
+        };
+        surfaces.push(levels);
+    }
+    let levels = &surfaces[0];
+    let m = &levels[0];
     let bytes = if png {
         let rgba = bcpack::pixels::blocks_to_rgba(
             mode,
@@ -217,19 +349,27 @@ fn cmd_export(o: &Opts) {
             m.height as usize,
         )
         .unwrap_or_else(|e| die(e));
-        let srgb = matches!(tex.dxgi, 72 | 78 | 99);
+        let srgb = matches!(tex.dxgi, 72 | 78 | 94..=96 | 99);
         ttpf::png_rgba_with_srgb(&rgba, m.width, m.height, srgb).unwrap_or_else(|e| die(e))
     } else {
-        ttpf::dds(&m.blocks, m.width, m.height, tex.dxgi).unwrap_or_else(|e| die(e))
+        let chains: Vec<Vec<&[u8]>> = surfaces
+            .iter()
+            .map(|levels| levels.iter().map(|m| m.blocks.as_slice()).collect())
+            .collect();
+        let refs: Vec<&[&[u8]]> = chains.iter().map(Vec::as_slice).collect();
+        let cube = tex.is_cube() && o.slice.is_none() && o.face.is_none();
+        ttpf::dds_subresources(&refs, m.width, m.height, tex.dxgi, cube).unwrap_or_else(|e| die(e))
     };
     std::fs::write(out, bytes).unwrap_or_else(|e| die(e));
     eprintln!(
-        "texture {ti}: {}x{} {}, {} BCPack chunk(s), {} blocks depend on unfitted table entries",
+        "texture {ti}: {}x{} {}, {} mip(s), {} surface(s), {} BCPack chunk(s), {} cache hit(s)",
         m.width,
         m.height,
         mode.name().to_ascii_uppercase(),
-        m.bcpack_chunks,
-        m.unfitted_blocks
+        levels.len(),
+        surfaces.len(),
+        decoder.bcpack_chunks,
+        decoder.cache_hits
     );
 }
 
@@ -273,11 +413,12 @@ fn cmd_scan(o: &Opts) {
     rayon::ThreadPoolBuilder::new()
         .num_threads(o.jobs)
         .build_global()
-        .ok();
+        .unwrap_or_else(|e| die(format!("cannot create worker pool: {e}")));
     if let Some(d) = &o.emit {
         std::fs::create_dir_all(d).unwrap_or_else(|e| die(e));
     }
     let t0 = Instant::now();
+    let mut failed_store = false;
     let mut total = Tally::default();
     let mut total_by_mode: BTreeMap<Mode, Tally> = BTreeMap::new();
     let mut stem_counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -293,6 +434,7 @@ fn cmd_scan(o: &Opts) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("{path}: {e}");
+                failed_store = true;
                 continue;
             }
         };
@@ -301,7 +443,7 @@ fn cmd_scan(o: &Opts) {
             .chunks
             .iter()
             .filter_map(|c| {
-                let mode = Mode::from_codec(c.codec).filter(|m| *m != Mode::Bc6h)?;
+                let mode = Mode::from_codec(c.codec)?;
                 let blocks = usize::try_from(c.vlen / mode.block_bytes() as u64).ok()?;
                 if blocks == 0 || blocks > o.max_blocks {
                     return None;
@@ -341,7 +483,14 @@ fn cmd_scan(o: &Opts) {
                     }
                 };
                 let s = Instant::now();
-                let r = decode_chunk(mode, raw, blocks, &o.window, &o.quads);
+                let r = decode_chunk_with_bc6h_tables(
+                    mode,
+                    &raw,
+                    blocks,
+                    &o.window,
+                    &o.quads,
+                    o.bc6h_tables_for(mode),
+                );
                 match r {
                     Ok(out) => {
                         t.secs = s.elapsed().as_secs_f64();
@@ -360,13 +509,13 @@ fn cmd_scan(o: &Opts) {
                         }
                     }
                     Err(e) => {
-                        let key = match e {
+                        let key = match &e {
                             rans::DecodeError::BadHeader { .. } => "bad header",
                             rans::DecodeError::NoProgress { .. } => "no progress",
                             rans::DecodeError::CycleLimit => "cycle limit",
                             rans::DecodeError::IllegalEndState { .. } => "illegal end state",
                             rans::DecodeError::TrailingData { .. } => "trailing data",
-                            rans::DecodeError::Invalid(_) => "invalid",
+                            rans::DecodeError::Invalid(message) => message.as_str(),
                         };
                         *t.errors.entry(key.into()).or_default() += 1;
                         *t.fail_by_blocks.entry(blocks).or_default() += 1;
@@ -450,6 +599,9 @@ fn cmd_scan(o: &Opts) {
             wall
         );
     }
+    if failed_store || total.ok != total.chunks || !total.errors.is_empty() {
+        process::exit(1);
+    }
 }
 
 /// CPU time of the calling thread in seconds when supported by the OS (the
@@ -501,8 +653,17 @@ fn cmd_bench(o: &Opts) {
         }
         None => 2.0,
     };
-    let decode =
-        || decode_chunk(o.format, &data, blocks, &o.window, &o.quads).unwrap_or_else(|e| die(e));
+    let decode = || {
+        decode_chunk_with_bc6h_tables(
+            o.format,
+            &data,
+            blocks,
+            &o.window,
+            &o.quads,
+            o.bc6h_tables_for(o.format),
+        )
+        .unwrap_or_else(|e| die(e))
+    };
     let warmup = decode();
     let (consumed, cycles) = (warmup.consumed, warmup.cycles);
     drop(warmup);

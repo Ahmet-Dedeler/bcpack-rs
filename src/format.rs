@@ -119,7 +119,31 @@ impl Mode {
         let target = blocks
             .checked_mul(self.symbols_per_block())
             .ok_or_else(|| crate::rans::DecodeError::Invalid("symbol count overflow".into()))?;
-        crate::rans::decode_slice(chunk, self.alphabet_bits(), target)
+        let lanes = crate::rans::decode_slice(chunk, self.alphabet_bits(), target)?;
+        for (lane, &bits) in self.alphabet_bits().iter().enumerate() {
+            if lanes
+                .lane(lane)
+                .iter()
+                .any(|&symbol| symbol >= 1u16 << (bits + 1))
+            {
+                return Err(crate::rans::DecodeError::Invalid(format!(
+                    "lane {lane}: symbol outside codec alphabet"
+                )));
+            }
+        }
+        if self == Mode::Bc7
+            && lanes
+                .lane(15)
+                .iter()
+                .skip(1)
+                .step_by(2)
+                .any(|v| v & 16 != 0)
+        {
+            return Err(crate::rans::DecodeError::Invalid(
+                "BC7 control has reserved high bit".into(),
+            ));
+        }
+        Ok(lanes)
     }
 
     /// Symbols each lane emits per block (one per 8 unpacked bytes).

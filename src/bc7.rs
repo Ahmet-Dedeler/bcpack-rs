@@ -41,7 +41,7 @@
 //! tables ship in `data/bc7.json` (see `docs/findings/bc345-bc7.md`).
 
 use crate::format::{self, Mode, Source, DICTIONARY};
-use crate::rans::{self, DecodeError, LaneOutput};
+use crate::rans::{DecodeError, LaneOutput};
 use serde_json::Value;
 
 /// Subsets per BC7 mode.
@@ -233,10 +233,14 @@ impl Tables {
         let mut t = Tables::empty();
         let ctl = v["control"].as_array().ok_or("bc7: missing \"control\"")?;
         for e in ctl {
-            let f: Vec<u64> = e
+            let values = e
                 .as_array()
-                .map(|a| a.iter().filter_map(|x| x.as_u64()).collect())
-                .unwrap_or_default();
+                .filter(|a| a.len() == 6)
+                .ok_or("bc7: bad control entry")?;
+            let f: Vec<u64> = values
+                .iter()
+                .map(|x| x.as_u64().ok_or("bc7: non-integer control field"))
+                .collect::<Result<_, _>>()?;
             if f.len() != 6 || f[0] > 31 || f[1] > 15 || f[2] > 7 {
                 return Err("bc7: bad control entry".into());
             }
@@ -270,7 +274,11 @@ impl Tables {
             a.iter()
                 .map(|x| match x {
                     Value::Null => Ok(0),
-                    x => x.as_u64().filter(|&x| x < lim).map(|x| x as u8).ok_or_else(|| format!("bc7: dictionary \"{key}\" value out of range")),
+                    x => x
+                        .as_u64()
+                        .filter(|&x| x < lim)
+                        .map(|x| x as u8)
+                        .ok_or_else(|| format!("bc7: dictionary \"{key}\" value out of range")),
                 })
                 .collect()
         };
@@ -279,7 +287,10 @@ impl Tables {
                 continue;
             }
             let (st, kn) = &mut t.dictionary[k];
-            if let Some(s) = e["subsets"].as_u64() {
+            if !e["subsets"].is_null() {
+                let s = e["subsets"]
+                    .as_u64()
+                    .ok_or("bc7: non-integer subset count")?;
                 if !(1..=3).contains(&s) {
                     return Err(format!("bc7: entry {k} subsets {s}"));
                 }
@@ -289,10 +300,16 @@ impl Tables {
             let (ep, eb) = (nums(e, "ep", 24, 256)?, nums(e, "ep_bits", 24, 9)?);
             let (ix, xb) = (nums(e, "ix", 32, 16)?, nums(e, "ix_bits", 32, 5)?);
             for j in 0..24 {
+                if e["ep"][j].is_null() && eb[j] != 0 {
+                    return Err("bc7: null endpoint cannot have known bits".into());
+                }
                 st.ep[j / 8][j % 8] = ep[j];
                 kn.ep[j / 8][j % 8] = eb[j];
             }
             for j in 0..32 {
+                if e["ix"][j].is_null() && xb[j] != 0 {
+                    return Err("bc7: null index cannot have known bits".into());
+                }
                 st.ix[j / 16][j % 16] = ix[j];
                 kn.ix[j / 16][j % 16] = xb[j];
             }
@@ -456,7 +473,11 @@ pub fn unpack(block: &[u8]) -> Option<(Control, State)> {
     }
     let mut at = mode + 1;
     let mut take = |n: u32| {
-        let x = if n == 0 { 0 } else { ((v >> at) & ((1u128 << n) - 1)) as u32 };
+        let x = if n == 0 {
+            0
+        } else {
+            ((v >> at) & ((1u128 << n) - 1)) as u32
+        };
         at += n;
         x
     };
@@ -664,11 +685,23 @@ pub fn assemble(lanes: &LaneOutput, t: &Tables) -> Rebuilt {
 
 /// Decode the 16 lane symbol streams of a BCPack BC7 chunk of `unpacked_len` bytes.
 pub fn decode_symbols(chunk: &[u8], unpacked_len: usize) -> Result<LaneOutput, DecodeError> {
-    rans::decode_slice(chunk, Mode::Bc7.alphabet_bits(), unpacked_len / 8)
+    if unpacked_len == 0 || !unpacked_len.is_multiple_of(16) {
+        return Err(DecodeError::Invalid(
+            "BC7 output size must contain whole blocks".into(),
+        ));
+    }
+    Mode::Bc7.decode_symbols(chunk, unpacked_len / 16)
 }
 
 /// BCPack BC7 chunk bytes -> BC7 blocks in stream order.
 pub fn decode(chunk: &[u8], unpacked_len: usize, t: &Tables) -> Result<Rebuilt, DecodeError> {
     let lanes = decode_symbols(chunk, unpacked_len)?;
-    Ok(assemble(&lanes, t))
+    let out = assemble(&lanes, t);
+    if out.unknown_controls != 0 || out.unfitted_blocks != 0 {
+        return Err(DecodeError::Invalid(format!(
+            "{} unknown BC7 controls; {} blocks depend on unknown table entries",
+            out.unknown_controls, out.unfitted_blocks
+        )));
+    }
+    Ok(out)
 }

@@ -182,7 +182,7 @@ fn clocked_decoders_agree_on_invalid_inputs() {
     );
     assert_eq!(
         compare_decoders(&[0x10, 0, 1], &[0], 1),
-        Err(DecodeError::NoProgress { consumed: 3 })
+        Err(DecodeError::IllegalEndState { lanes: vec![0] })
     );
     assert_eq!(
         compare_decoders(&[0x10, 3, 0xff, 0xff, 0xff, 0xff], &[0], 1),
@@ -344,7 +344,13 @@ fn golden_hashes() {
     let mut got = Vec::new();
     for &(seed, blocks) in &[(1u64, 256usize), (2, 1024), (3, 4096)] {
         let (stream, _) = encode::synthetic_bc1(seed, blocks, 500);
-        let out = bc1::decode(&stream, blocks, &w, &q).unwrap();
+        // Historical hashes describe diagnostic assembly with unknown index presets.
+        let lanes = bc1::decode_symbols(&stream, blocks).unwrap();
+        let out = bc1::assemble_with_history(&lanes, &w, &q, &bc1::IndexHistory::empty());
+        assert!(out.unfitted_blocks > 0);
+        assert!(
+            bc1::decode_with_history(&stream, blocks, &w, &q, &bc1::IndexHistory::empty()).is_err()
+        );
         got.push(format!(
             "{seed}:{blocks}:{}",
             hex(&Sha256::digest(&out.blocks))
@@ -371,9 +377,12 @@ fn default_tables_load() {
     assert!(w.fitted_count() >= 16);
     let q = QuadTable::default_table();
     let mut seen = std::collections::HashSet::new();
-    for c in q.codes.iter() {
-        assert!(seen.insert(*c), "codebook must be a bijection");
+    for (i, c) in q.codes.iter().enumerate() {
+        if q.known[i] {
+            assert!(seen.insert(*c), "known codebook entries must be distinct");
+        }
     }
+    assert_eq!(q.known.iter().filter(|&&known| known).count(), 256);
     // symbols 0-3 are the uniform quadrants, code = sym ^ 2 (measured exactly)
     for (s, code) in q.codes.iter().take(4).enumerate() {
         assert_eq!(*code, [(s ^ 2) as u8; 4]);
@@ -386,7 +395,13 @@ fn python_vectors() {
     let (w, q) = test_tables();
     for &(seed, blocks) in &[(11u64, 64usize), (12, 700)] {
         let (stream, syms) = encode::synthetic_bc1(seed, blocks, 150);
-        let out = bc1::decode(&stream, blocks, &w, &q).unwrap();
+        // Historical hashes describe diagnostic assembly with unknown index presets.
+        let lanes = bc1::decode_symbols(&stream, blocks).unwrap();
+        let out = bc1::assemble_with_history(&lanes, &w, &q, &bc1::IndexHistory::empty());
+        assert!(out.unfitted_blocks > 0);
+        assert!(
+            bc1::decode_with_history(&stream, blocks, &w, &q, &bc1::IndexHistory::empty()).is_err()
+        );
         let path = format!(
             "{}/tests/vectors/synthetic_{seed}.json",
             env!("CARGO_MANIFEST_DIR")
@@ -439,18 +454,18 @@ fn ttpf_codec_mask_high_file_offset_and_mip_bounds() {
     // Bits 24..25 belong to file_off, so codec must stay 0x04, not 0x05.
     let mut data = vec![0u8; 0x18 + 16];
     data[..4].copy_from_slice(b"RDS5");
-    data[4..8].copy_from_slice(&2u32.to_le_bytes());
+    data[4..8].copy_from_slice(&3u32.to_le_bytes());
     let a0: u32 = (1u32 << 24) | ((bcpack::ttpf::CODEC_BC1 as u32) << 24);
     let a1: u32 = (1u32 << 24) | 1u32;
     data[0x18..0x1C].copy_from_slice(&a0.to_le_bytes());
     data[0x1C..0x20].copy_from_slice(&0u32.to_le_bytes());
     data[0x20..0x24].copy_from_slice(&a1.to_le_bytes());
     data[0x24..0x28].copy_from_slice(&1u32.to_le_bytes());
-    let store = bcpack::ttpf::Store::from_bytes(data).unwrap();
-    assert_eq!(store.chunks.len(), 1);
-    assert_eq!(store.chunks[0].file_off, 0x1_0000_0000);
-    assert_eq!(store.chunks[0].codec, bcpack::ttpf::CODEC_BC1);
-    assert!(store.chunk_bytes(99, true).is_err());
+    let chunk = bcpack::ttpf::Chunk::from_words(0, a0, 0, a1, 1).unwrap();
+    assert_eq!(chunk.file_off, 0x1_0000_0000);
+    assert_eq!(chunk.codec, bcpack::ttpf::CODEC_BC1);
+    // Address decoding is independent of storage bounds; the truncated file is invalid.
+    assert!(bcpack::ttpf::Store::from_bytes(data).is_err());
 
     // Invalid mip inputs must return None, not panic on shift overflow
     assert!(bcpack::ttpf::mip_chain_bc1(0, 0, 64, 1).is_none());
@@ -477,9 +492,14 @@ fn bc1_lane1_index_reference() {
             })
             .collect();
         let stream = encode::encode_lanes(&bc1::BC1_ALPHABET_BITS, &lanes).unwrap();
-        bc1::decode(&stream, 2, &bc1::Window::default_table(), &bc1::QuadTable::default_table())
-            .unwrap()
-            .blocks
+        bc1::decode(
+            &stream,
+            2,
+            &bc1::Window::default_table(),
+            &bc1::QuadTable::default_table(),
+        )
+        .unwrap()
+        .blocks
     };
     let first = [0xa1, 0x17, 0x5d, 0xf0, 0x50, 0x50, 0xfa, 0xaf];
     let a = run(0);

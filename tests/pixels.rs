@@ -11,6 +11,38 @@ use bcpack::encode::Rng;
 use bcpack::format::Mode;
 use bcpack::pixels;
 
+// Pixel/export fixtures must not depend on unknown pre-chunk index histories.
+fn known_stream(mode: Mode, seed: u64, blocks: usize, max_frag: usize) -> (Vec<u8>, Vec<Vec<u16>>) {
+    let (_, mut rows) = bcpack::encode::synthetic(mode, seed, blocks, max_frag);
+    rows[0].fill(0);
+    rows[1].fill(0);
+    if mode == Mode::Bc1 {
+        for lane in &mut rows[8..12] {
+            for v in lane {
+                if [229, 235, 247, 248].contains(v) {
+                    *v = 0;
+                }
+            }
+        }
+    }
+    let lanes = rows
+        .iter()
+        .map(|row| {
+            row.chunks(max_frag)
+                .map(|part| bcpack::encode::Fragment {
+                    symbols: part.to_vec(),
+                    q: 0,
+                    z: 0,
+                })
+                .collect()
+        })
+        .collect::<Vec<_>>();
+    (
+        bcpack::encode::encode_lanes(mode.alphabet_bits(), &lanes).unwrap(),
+        rows,
+    )
+}
+
 fn bc4_block(e0: u8, e1: u8, codes: [u8; 16]) -> [u8; 8] {
     let mut v = e0 as u64 | (e1 as u64) << 8;
     for (p, &c) in codes.iter().enumerate() {
@@ -44,7 +76,7 @@ fn pixel_decode_rejects_malformed_input() {
         (Mode::Bc7, &[0; 15][..], 1, 1, 4, 4),
         (Mode::Bc4, &[0; 8][..], 1, 1, 5, 4),
         (Mode::Bc3, &[][..], usize::MAX, 2, 4, 4),
-        (Mode::Bc6h, &[0; 16][..], 1, 1, 4, 4),
+        (Mode::Bc6h, &[0; 15][..], 1, 1, 4, 4),
     ] {
         let err = pixels::blocks_to_rgba(mode, false, input, bw, bh, w, h).unwrap_err();
         assert_eq!(err.kind(), InvalidInput);
@@ -417,7 +449,7 @@ fn synthetic_streams_decode_to_pixels() {
     let quads = bcpack::bc1::QuadTable::default_table();
     for mode in [Mode::Bc1, Mode::Bc3, Mode::Bc4, Mode::Bc5, Mode::Bc7] {
         let blocks = 37;
-        let (stream, _) = bcpack::encode::synthetic(mode, 23, blocks, 11);
+        let (stream, _) = known_stream(mode, 23, blocks, 11);
         let out = bcpack::decode_chunk(mode, &stream, blocks, &window, &quads).unwrap();
         assert_eq!(out.blocks.len(), blocks * mode.block_bytes());
         let bb = mode.block_bytes();
@@ -495,7 +527,7 @@ fn build_store(chunks: &[(Mode, Vec<u8>, u64)], textures: &[StoreTex]) -> Vec<u8
     }
     put_entry(n - 1, end_off as u64, vpos, 0, 0);
     data[0..4].copy_from_slice(b"RDS5");
-    data[4..8].copy_from_slice(&(n as u32).to_le_bytes());
+    data[4..8].copy_from_slice(&((n + 1) as u32).to_le_bytes());
     data[8..12].copy_from_slice(&(vpos as u32).to_le_bytes());
     data[12..16].copy_from_slice(&(((vpos >> 32) & 0xFF) as u32).to_le_bytes());
     let etpf_off = data.len().div_ceil(256) * 256;
@@ -509,8 +541,8 @@ fn build_store(chunks: &[(Mode, Vec<u8>, u64)], textures: &[StoreTex]) -> Vec<u8
         for t in textures {
             let d0 = ((t.width - 1) & 0x3FFF)
                 | (((t.height - 1) & 0x3FFF) << 14)
-                | (((t.mips - 1) & 0xF) << 28);
-            let d1 = ((t.dxgi & 0x7F) << 3) | ((t.tile_mode & 0xF) << 24);
+                | ((t.mips & 0xF) << 28);
+            let d1 = ((t.dxgi & 0x7F) << 3) | (1 << 21) | ((t.tile_mode & 0xF) << 24);
             let d2 = ((vstarts[t.chunk] >> 12) & 0x1F_FFFF) as u32;
             data.extend_from_slice(&d0.to_le_bytes());
             data.extend_from_slice(&d1.to_le_bytes());
@@ -530,7 +562,7 @@ fn tile_store(mode: Mode, dxgi: u32, seed: u64) -> (Vec<u8>, usize) {
     let bb = mode.block_bytes();
     let vlen = 4096u64;
     let blocks = (vlen / bb as u64) as usize;
-    let (stream, _) = bcpack::encode::synthetic(mode, seed, blocks, 128);
+    let (stream, _) = known_stream(mode, seed, blocks, 128);
     let store = build_store(
         &[(mode, stream, vlen)],
         &[StoreTex {
@@ -556,6 +588,7 @@ fn png_round_trip_all_formats() {
         (Mode::Bc3, 77),
         (Mode::Bc4, 80),
         (Mode::Bc5, 83),
+        (Mode::Bc6h, 95),
         (Mode::Bc7, 98),
     ] {
         let (store_bytes, blocks) = tile_store(mode, dxgi, 31);
@@ -612,6 +645,9 @@ fn cli_exports_png_and_dds_for_every_format_and_scans_all_formats() {
         (Mode::Bc4, 81, false),
         (Mode::Bc5, 83, false),
         (Mode::Bc5, 84, false),
+        (Mode::Bc6h, 94, true),
+        (Mode::Bc6h, 95, true),
+        (Mode::Bc6h, 96, true),
         (Mode::Bc7, 99, true),
     ] {
         let (store_bytes, _) = tile_store(mode, dxgi, 41);
@@ -631,16 +667,20 @@ fn cli_exports_png_and_dds_for_every_format_and_scans_all_formats() {
         let store = bcpack::ttpf::Store::from_bytes(store_bytes).unwrap();
         let m =
             bcpack::texture_mip0(&store, &store.textures().unwrap()[0], &window, &quads).unwrap();
-        let signed = matches!(dxgi, 81 | 84);
+        let signed = matches!(dxgi, 81 | 84 | 96);
         let rgba = pixels::blocks_to_rgba(mode, signed, &m.blocks, m.bw, m.bh, 16, 8).unwrap();
         let mut buf = vec![0; reader.output_buffer_size().unwrap()];
         let info = reader.next_frame(&mut buf).unwrap();
         assert_eq!(&buf[..info.buffer_size()], &rgba, "DXGI {dxgi}");
         run(&["ttpf-export", "store.ttpf", "0", "out.dds"]);
         let dds = fs::read(dir.join("out.dds")).unwrap();
-        let fourcc = if mode == Mode::Bc1 { b"DXT1" } else { b"DX10" };
+        let fourcc = if mode == Mode::Bc1 && dxgi == 71 {
+            b"DXT1"
+        } else {
+            b"DX10"
+        };
         assert_eq!(&dds[84..88], fourcc, "{}", mode.name());
-        if mode != Mode::Bc1 {
+        if mode != Mode::Bc1 || dxgi != 71 {
             assert_eq!(&dds[128..132], &dxgi.to_le_bytes());
         }
     }
@@ -654,18 +694,19 @@ fn cli_exports_png_and_dds_for_every_format_and_scans_all_formats() {
         Mode::Bc1,
         Mode::Bc3,
         Mode::Bc5,
+        Mode::Bc6h,
     ]
     .into_iter()
     .enumerate()
     {
         let blocks = 4096usize / mode.block_bytes();
-        let (stream, _) = bcpack::encode::synthetic(mode, 5 + i as u64, blocks, 128);
+        let (stream, _) = known_stream(mode, 5 + i as u64, blocks, 128);
         chunks.push((mode, stream, 4096u64));
     }
     fs::write(dir.join("multi.ttpf"), build_store(&chunks, &[])).unwrap();
     let out = run(&["scan", "--emit", "emit", "multi.ttpf"]);
     assert!(out.contains("TOTAL bc1: 3/3 converged"), "{out}");
-    for name in ["bc3", "bc4", "bc5", "bc7"] {
+    for name in ["bc3", "bc4", "bc5", "bc6h", "bc7"] {
         assert!(
             out.contains(&format!("  {name}: 1/1 converged")),
             "{name}: {out}"
@@ -691,19 +732,73 @@ fn cli_exports_png_and_dds_for_every_format_and_scans_all_formats() {
     assert!(dir.join("sample/multi_0.bc1").is_file());
     assert!(!dir.join("sample/multi_2.bc1").exists());
     assert!(dir.join("sample/multi_4.bc1").is_file());
-    for name in ["bc3", "bc4", "bc5", "bc7"] {
+    for name in ["bc3", "bc4", "bc5", "bc6h", "bc7"] {
         assert!(
             out.contains(&format!("TOTAL {name}: 1/1 converged")),
             "{name}: {out}"
         );
     }
     let out = run(&["scan", "--max-blocks", "256", "multi.ttpf"]);
-    assert!(out.contains("TOTAL 3/3 converged"), "{out}");
-    for name in ["bc3", "bc5", "bc7"] {
+    assert!(out.contains("TOTAL 4/4 converged"), "{out}");
+    for name in ["bc3", "bc5", "bc6h", "bc7"] {
         assert!(
             out.contains(&format!("TOTAL {name}: 1/1 converged")),
             "{name}: {out}"
         );
     }
     fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn bc1_preview_expansion_and_interpolation_convention() {
+    // Pin integer preview values separately from float-based decoder snapshots.
+    for (five_bits, byte) in [(3, 24), (7, 57), (24, 198), (28, 231)] {
+        let c = (five_bits << 11) | five_bits;
+        assert_eq!(pixels::bc1_palette(c, 0)[0], [byte, 0, byte, 255]);
+    }
+    assert_eq!(
+        pixels::bc1_palette(3, 1),
+        [
+            [0, 0, 24, 255],
+            [0, 0, 8, 255],
+            [0, 0, 19, 255],
+            [0, 0, 13, 255],
+        ]
+    );
+    assert_eq!(pixels::bc1_palette(1, 3)[3], [0, 0, 0, 0]);
+    assert_eq!(pixels::bc1_palette_opaque(1, 3)[3][3], 255);
+}
+
+#[test]
+fn snorm_preview_keeps_fractional_interpolants_until_display_quantization() {
+    // Exact rational interpolation, then [-1,1] -> [0,255], nearest/half-up.
+    for (a, b, expected) in [
+        (-126i8, -127i8, [1, 0, 1, 1, 1, 0, 0, 0]),
+        (1, 0, [129, 128, 128, 128, 128, 128, 128, 128]),
+        (-1, 1, [126, 129, 127, 127, 128, 128, 0, 255]),
+        (127, -128, [255, 0, 219, 182, 146, 109, 73, 36]),
+    ] {
+        let block = bc4_block(a as u8, b as u8, CODES);
+        let gray = pixels::bc4_to_rgba(&block, 1, 1, 4, 4, true).unwrap();
+        let pair = [block.as_slice(), block.as_slice()].concat();
+        let rg = pixels::bc5_to_rgba(&pair, 1, 1, 4, 4, true).unwrap();
+        for (pixel, code) in CODES.into_iter().enumerate() {
+            let v = expected[code as usize];
+            assert_eq!(&gray[pixel * 4..pixel * 4 + 4], &[v, v, v, 255]);
+            assert_eq!(&rg[pixel * 4..pixel * 4 + 4], &[v, v, 0, 255]);
+        }
+    }
+}
+
+#[test]
+fn snorm_minimum_endpoint_comparison_policy_is_deterministic() {
+    // RGTC permits implementation-dependent comparison for (-127,-128).
+    // This preview clamps both endpoints before selecting the palette branch.
+    for (a, b) in [(0x81, 0x80), (0x80, 0x81), (0x80, 0x80)] {
+        let got = pixels::bc4_to_rgba(&bc4_block(a, b, CODES), 1, 1, 4, 4, true).unwrap();
+        for (pixel, code) in CODES.into_iter().enumerate() {
+            let v = if code == 7 { 255 } else { 0 };
+            assert_eq!(&got[pixel * 4..pixel * 4 + 4], &[v, v, v, 255]);
+        }
+    }
 }

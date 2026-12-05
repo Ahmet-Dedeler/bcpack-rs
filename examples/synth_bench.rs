@@ -23,9 +23,16 @@ fn main() {
         bc1::Window::default_table(),
         bc1::QuadTable::default_table(),
     );
-    for mode in [Mode::Bc1, Mode::Bc3, Mode::Bc4, Mode::Bc5, Mode::Bc7] {
+    for mode in [
+        Mode::Bc1,
+        Mode::Bc3,
+        Mode::Bc4,
+        Mode::Bc5,
+        Mode::Bc6h,
+        Mode::Bc7,
+    ] {
         for blocks in [4_096usize, 16_384, 65_536, 524_288] {
-            let (stream, _) = encode::synthetic(mode, 7, blocks, 4096);
+            let stream = encode::synthetic(mode, 7, blocks, 4096).0;
             let out = (blocks * mode.block_bytes()) as f64 / 1e6;
             let lanes = best(
                 || {
@@ -52,6 +59,33 @@ fn main() {
                 out / lanes,
                 out / whole
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn benchmark_inputs_satisfy_strict_decoding() {
+        let window = bc1::Window::default_table();
+        let quads = bc1::QuadTable::default_table();
+        for mode in [
+            Mode::Bc1,
+            Mode::Bc3,
+            Mode::Bc4,
+            Mode::Bc5,
+            Mode::Bc6h,
+            Mode::Bc7,
+        ] {
+            for blocks in [1, 512, 4096] {
+                let stream = encode::synthetic(mode, 7, blocks, 4096).0;
+                let out = decode_chunk(mode, &stream, blocks, &window, &quads).unwrap();
+                assert_eq!(out.unfitted_blocks, 0);
+                assert_eq!(out.consumed, stream.len());
+                assert_eq!(out.blocks.len(), blocks * mode.block_bytes());
+            }
         }
     }
 }

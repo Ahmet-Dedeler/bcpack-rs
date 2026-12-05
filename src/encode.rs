@@ -223,7 +223,8 @@ pub fn synthetic_bc1(seed: u64, blocks: usize, max_frag: usize) -> (Vec<u8>, Vec
 }
 
 /// Generate a deterministic stream and its lane symbols for the given mode.
-/// BC7 controls are sampled from the fitted table so every block can be rebuilt.
+/// BC7 controls are sampled from the fitted table; BC6H controls use its public
+/// 14-mode/32-partition layout. Reconstruction still requires available predictors.
 pub fn synthetic(
     mode: Mode,
     seed: u64,
@@ -239,13 +240,21 @@ pub fn synthetic(
     let mut lanes = Vec::new();
     let mut syms = Vec::new();
     for (lane, &a) in ab.iter().enumerate() {
-        if mode == Mode::Bc7 && lane == 15 {
-            let codes: Vec<_> = bc7::Tables::default_table()
-                .control
-                .iter()
-                .enumerate()
-                .filter_map(|(code, c)| c.map(|_| code))
-                .collect();
+        if matches!(mode, Mode::Bc6h | Mode::Bc7) && lane == 15 {
+            let codes: Vec<_> = if mode == Mode::Bc6h {
+                (0..14)
+                    .flat_map(|mode| {
+                        (0..if mode < 10 { 32 } else { 1 }).map(move |part| mode | part << 5)
+                    })
+                    .collect()
+            } else {
+                bc7::Tables::default_table()
+                    .control
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(code, c)| c.map(|_| code))
+                    .collect()
+            };
             let symbols: Vec<_> = (0..blocks)
                 .flat_map(|_| {
                     let code = codes[rng.below(codes.len() as u64) as usize];

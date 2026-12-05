@@ -52,7 +52,7 @@ BC1_ENDPOINT_WIDTHS = (5, 6, 5, 5, 6, 5)   # lanes 2..7 = R0 G0 B0 R1 G1 B1
 IDLE, HDR0, HDR1, HDR2, PROC, DRAIN = range(6)
 
 
-class BCPackError(Exception):
+class BCPackError(ValueError):
     pass
 
 
@@ -155,15 +155,17 @@ def decode_lanes(data, alphabet_bits, targets, window=FEED_WINDOW, source=None):
     unless every lane finished with a legal end state.
     """
     n = len(alphabet_bits)
+    if type(window) is not int or not 1 <= window <= FEED_WINDOW:
+        raise BCPackError("feed window must be in 1..=8")
     if n == 0 or n > 16:
         raise BCPackError("lane count %d not in 1..=16" % n)
     if len(targets) != n:
         raise BCPackError("targets length %d != lane count %d" % (len(targets), n))
     for i, ab in enumerate(alphabet_bits):
-        if not (0 <= ab <= 8):
+        if type(ab) is not int or not (0 <= ab <= 8):
             raise BCPackError("lane %d: alphabet_bits %d not in 0..=8" % (i, ab))
     for i, t in enumerate(targets):
-        if t <= 0:
+        if type(t) is not int or not 0 < t <= 0x7fffffff:
             raise BCPackError("lane %d: bad symbol count %d" % (i, t))
     lanes = [Lane(i, alphabet_bits[i], targets[i]) for i in range(n)]
     slots = [False] * n
@@ -279,6 +281,8 @@ def decode_lanes(data, alphabet_bits, targets, window=FEED_WINDOW, source=None):
                             ln.state = IDLE
                             ln.final = ln.forward_state(x, ln.sym) if nsf else x
                 elif x <= L:
+                    if ln.flush and x not in LEGAL:
+                        raise BCPackError("lane %d: flushed fragment ended in an illegal state" % ln.idx)
                     if new_out > 0:
                         ln.state = HDR0
                         if ln.flush:
@@ -320,21 +324,59 @@ def decode_symbols(chunk, blocks):
 # BC1 semantics
 # ---------------------------------------------------------------------------
 def load_window(path=os.path.join(DATA, "bc1_window.json")):
-    """256 preset endpoint tuples (unfitted slots read as zeros) + fitted mask."""
-    d = json.load(open(path))
-    win = [(0, 0, 0, 0, 0, 0)] * 256
-    fitted = [False] * 256
-    for s, e in enumerate(d["slots"]):
-        if e is not None:
-            win[s] = tuple(e["value"])
-            fitted[s] = True
-    return win, fitted
+    """Validated endpoint window (None for unavailable slots) and known-entry mask."""
+    with open(path, encoding="utf-8") as handle:
+        document = json.load(handle)
+    slots = document.get('slots') if isinstance(document, dict) else None
+    if not isinstance(slots, list) or len(slots) != 256:
+        raise BCPackError('window needs 256 slots')
+    result = [None]*256
+    known = [False]*256
+    for i,entry in enumerate(slots):
+        if entry is None:continue
+        row=entry.get('value') if isinstance(entry,dict) else None
+        if not isinstance(row,list) or len(row)!=6 or any(type(v) is not int or not 0<=v<1<<bits for v,bits in zip(row,BC1_ENDPOINT_WIDTHS)):
+            raise BCPackError('invalid endpoint window entry')
+        result[i]=tuple(row);known[i]=True
+    return result,known
 
 
 def load_quad_table(path=os.path.join(DATA, "bc1_quad_table.json")):
-    """symbol -> codes (TL, TR, BL, BR) of a 2x2 pixel group."""
-    d = json.load(open(path))
-    return [tuple(e["codes"]) for e in sorted(d["entries"], key=lambda e: e["sym"])]
+    with open(path, encoding="utf-8") as handle:
+        document=json.load(handle)
+    entries=document.get('entries') if isinstance(document,dict) else None
+    if not isinstance(entries,list) or len(entries)!=256:
+        raise BCPackError('quad table needs 256 symbols')
+    result=[None]*256
+    seen=set()
+    for entry in entries:
+        if not isinstance(entry,dict):raise BCPackError('invalid quad entry')
+        sym=entry.get('sym');codes=entry.get('codes')
+        if type(sym) is not int or not 0<=sym<256 or sym in seen:
+            raise BCPackError('invalid or duplicate quad symbol')
+        seen.add(sym)
+        if codes is None:continue
+        if not isinstance(codes,list) or len(codes)!=4 or any(type(v) is not int or not 0<=v<4 for v in codes):
+            raise BCPackError('invalid quadrant codes')
+        result[sym]=tuple(codes)
+    return result
+
+
+def load_index_history(path=os.path.join(DATA, "bc1_index_history.json")):
+    with open(path, encoding="utf-8") as handle:
+        d = json.load(handle)
+    slots = d.get("slots") if isinstance(d, dict) else None
+    if not isinstance(slots, list) or len(slots) != 256:
+        raise BCPackError("index history needs 256 slots")
+    result = []
+    for row in slots:
+        if row is None:
+            result.append(None)
+            continue
+        if not isinstance(row, list) or len(row) != 16 or any(type(v) is not int or not 0 <= v <= 3 for v in row):
+            raise BCPackError("index history needs 16 integer positions in 0..3")
+        result.append(sum(v << (2*p) for p,v in enumerate(row)))
+    return result
 
 
 def back_distance(v):
@@ -351,7 +393,7 @@ def references(d, x):
     return (x + unzigzag(d)) & 255, x
 
 
-def endpoints(syms, window, fitted=None):
+def _endpoints(syms, window, fitted=None):
     """Lanes 0-7 -> list of (R0, G0, B0, R1, G1, B1) per block, plus the number of
     blocks whose reference chain reaches an unfitted window slot."""
     n = len(syms[0])
@@ -372,10 +414,17 @@ def endpoints(syms, window, fitted=None):
         else:
             slot = (i - d) & 255
             P = window[slot]
-            t = fitted is not None and not fitted[slot]
+            t = P is None or (fitted is not None and not fitted[slot])
+            if P is None: P = zero  # Diagnostic placeholder; strict decode rejects taint.
         E[i] = tuple((P[k] + unzigzag(res[k][i])) % mods[k] for k in range(6))
         tainted[i] = t
-    return E, sum(tainted)
+    return E, tainted
+
+
+def endpoints(syms, window, fitted=None):
+    """Diagnostic endpoint reconstruction and number of unknown endpoint blocks."""
+    values,unknown=_endpoints(syms,window,fitted)
+    return values,sum(unknown)
 
 
 QUAD_ORIGIN = ((0, 0), (2, 0), (0, 2), (2, 2))   # (x, y) of TL, TR, BL, BR groups
@@ -388,6 +437,9 @@ def quad_masks(table):
     for q, (ox, oy) in enumerate(QUAD_ORIGIN):
         row = []
         for codes in table:
+            if codes is None:
+                row.append(0)
+                continue
             w = 0
             for k, (dx, dy) in enumerate(GROUP_PIXEL):
                 x, y = ox + dx, oy + dy
@@ -413,8 +465,10 @@ def add_index_reference(word, ref_lines):
     return word, lines
 
 
-def assemble_bc1(syms, window, table, fitted=None):
-    E, tainted = endpoints(syms, window, fitted)
+def assemble_bc1(syms, window, table, fitted=None, index_history=None):
+    if index_history is None: index_history = load_index_history()
+    E, endpoint_unknown = _endpoints(syms, window, fitted)
+    index_unknown = [False]*len(E)
     masks = quad_masks(table)
     out = bytearray()
     lines = [0] * len(E)
@@ -423,13 +477,21 @@ def assemble_bc1(syms, window, table, fitted=None):
         c1 = (e[3] << 11) | (e[4] << 5) | e[5]
         idx = masks[0][syms[8][i]] | masks[1][syms[9][i]] | masks[2][syms[10][i]] | masks[3][syms[11][i]]
         x = syms[1][i] & 255
-        ref = lines[i - x] if 0 < x <= i else 0   # before block 0: no known table, read zero
+        if 0 < x <= i:
+            ref, unknown = lines[i-x], index_unknown[i-x]
+        elif x > i:
+            ref = index_history[(i-x)&255]
+            unknown = ref is None
+            ref = ref or 0
+        else:
+            ref, unknown = 0, False
+        index_unknown[i] = unknown or any(table[syms[lane][i]] is None for lane in range(8,12))
         idx, lines[i] = add_index_reference(idx, ref)
         out += struct.pack("<HHI", c0, c1, idx)
-    return bytes(out), tainted
+    return bytes(out), sum(e or x for e,x in zip(endpoint_unknown,index_unknown))
 
 
-def decode_bc1(chunk, blocks, window=None, table=None):
+def decode_bc1(chunk, blocks, window=None, table=None, index_history=None):
     """BCPack BC1 chunk bytes -> BC1 blocks (8 bytes each, stream / Gfx10 order)."""
     if window is None:
         window, fitted = load_window()
@@ -437,7 +499,8 @@ def decode_bc1(chunk, blocks, window=None, table=None):
         fitted = None
     table = table or load_quad_table()
     syms, _ = decode_symbols(chunk, blocks)
-    data, _ = assemble_bc1(syms, window, table, fitted)
+    data, unknown = assemble_bc1(syms, window, table, fitted, index_history)
+    if unknown:raise BCPackError("%d BC1 blocks depend on unknown table entries" % unknown)
     return data
 
 
@@ -470,7 +533,12 @@ def selftest():
             # same test tables as tests/roundtrip.rs::test_tables
             win = [tuple((s * 7 + k * 13) % (1 << BC1_ENDPOINT_WIDTHS[k]) for k in range(6)) for s in range(256)]
             tab = [tuple((s >> (2 * k)) & 3 for k in range(4)) for s in range(256)]
-            out = decode_bc1(chunk, v["blocks"], window=win, table=tab)
+            # Frozen hashes include diagnostic placeholders; they are not successful decodes.
+            out, unknown = assemble_bc1(syms, win, tab, index_history=[None]*256)
+            if unknown:
+                try:decode_bc1(chunk,v['blocks'],window=win,table=tab,index_history=[None]*256)
+                except BCPackError:pass
+                else:raise AssertionError('unknown history must be refused')
             assert hashlib.sha256(out).hexdigest() == v["bc1_sha256"], fn
         n += 1
     print("selftest ok: tables, inverse, %d synthetic vectors" % n)
@@ -496,4 +564,7 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    try:sys.exit(main(sys.argv))
+    except (OSError, ValueError) as exc:
+        print("bcpack: "+str(exc),file=sys.stderr)
+        sys.exit(1)
